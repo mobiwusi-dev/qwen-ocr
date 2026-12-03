@@ -30,9 +30,10 @@ impl ApiConfig {
             .ok_or_else(|| anyhow!("缺少 API key 环境变量（QWEN_OCR_API_KEY / DASHSCOPE_API_KEY / BAILIAN_API_KEY）"))?;
         Ok(ApiConfig {
             api_key,
-            base_url: std::env::var("QWEN_OCR_BASE_URL").unwrap_or_else(|_| DEFAULT_BASE_URL.into()),
-            ocr_model: std::env::var("QWEN_OCR_MODEL").unwrap_or_else(|_| DEFAULT_OCR_MODEL.into()),
-            vlm_model: std::env::var("QWEN_VLM_MODEL").unwrap_or_else(|_| DEFAULT_VLM_MODEL.into()),
+            // env_first 滤空串：凭据留空时宿主可能注入空值，不能覆盖默认
+            base_url: env_first(&["QWEN_OCR_BASE_URL"]).unwrap_or_else(|| DEFAULT_BASE_URL.into()),
+            ocr_model: env_first(&["QWEN_OCR_MODEL"]).unwrap_or_else(|| DEFAULT_OCR_MODEL.into()),
+            vlm_model: env_first(&["QWEN_VLM_MODEL"]).unwrap_or_else(|| DEFAULT_VLM_MODEL.into()),
         })
     }
 
