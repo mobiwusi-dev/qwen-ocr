@@ -67,22 +67,32 @@ detect_repo() {
   # git@host:owner/repo.git | https://host/owner/repo.git → owner/repo
   sed -E 's#^git@[^:]+:##; s#^https?://[^/]+/##; s#\.git$##' <<<"$git_remote"
 }
-detect_api() {
-  local host
-  host="$(sed -E 's#^git@([^:]+):.*#\1#; s#^https?://([^/]+)/.*#\1#' <<<"$git_remote")"
-  [ -n "$host" ] && echo "https://$host/api/v1"
+detect_host() {
+  sed -E 's#^git@([^:]+):.*#\1#; s#^https?://([^/]+)/.*#\1#' <<<"$git_remote"
 }
 
+# GitHub 与 Gitea（union 自建）双平台：建 release 的 REST 形状一致，
+# 差异在 API 根与资产上传（Gitea 同主机 /api/v1 + multipart；
+# GitHub api.github.com 建 + uploads.github.com 传，二进制 body）。
+HOST="$(detect_host)"
+if [[ "$HOST" == github.com ]]; then
+  FORGE="github"
+  API_DEFAULT="https://api.github.com"
+else
+  FORGE="gitea"
+  API_DEFAULT="${HOST:+https://$HOST/api/v1}"
+fi
+
 if [ -n "${GITEA_TOKEN:-}" ]; then
-  API="${GITEA_API:-$(detect_api)}"
+  API="${GITEA_API:-$API_DEFAULT}"
   REPO="${GITEA_REPO:-$(detect_repo)}"
   if [ -z "$API" ] || [ -z "$REPO" ]; then
-    echo "release: 推导不出 Gitea API/仓库（remote=$git_remote），请显式传 GITEA_API / GITEA_REPO" >&2
+    echo "release: 推导不出 API/仓库（remote=$git_remote），请显式传 GITEA_API / GITEA_REPO" >&2
     exit 1
   fi
   TAG="att/$NAME/v$VERSION"
   auth=(-H "Authorization: token $GITEA_TOKEN")
-  echo "==> 创建 release ${REPO} tag=${TAG}"
+  echo "==> 创建 release ${REPO} tag=${TAG}（${FORGE}）"
   RELEASE_ID="$(curl -fsS -X POST "$API/repos/$REPO/releases" "${auth[@]}" \
     -H "Content-Type: application/json" \
     -d "{\"tag_name\":\"$TAG\",\"name\":\"$NAME $VERSION\",\"prerelease\":false}" | sed -E 's/.*"id":([0-9]+).*/\1/' | head -1)"
@@ -93,14 +103,22 @@ if [ -n "${GITEA_TOKEN:-}" ]; then
   for PLATFORM in ${TARGETS//,/ }; do
     for f in "$DIST/$PLATFORM/$NAME-$VERSION-$PLATFORM.tar.gz" "$DIST/$PLATFORM/$NAME-$VERSION-$PLATFORM.tar.gz.sha256"; do
       echo "==> 上传资产 $(basename "$f")"
-      curl -fsS -X POST "$API/repos/$REPO/releases/$RELEASE_ID/assets?name=$(basename "$f")" \
-        "${auth[@]}" -F "attachment=@$f" >/dev/null
+      if [ "$FORGE" = "github" ]; then
+        curl -fsS -X POST "https://uploads.github.com/repos/$REPO/releases/$RELEASE_ID/assets?name=$(basename "$f")" \
+          "${auth[@]}" -H "Content-Type: application/octet-stream" --data-binary "@$f" >/dev/null
+      else
+        curl -fsS -X POST "$API/repos/$REPO/releases/$RELEASE_ID/assets?name=$(basename "$f")" \
+          "${auth[@]}" -F "attachment=@$f" >/dev/null
+      fi
     done
   done
-  DL_BASE="$(sed -E 's#/api/v1$##' <<<"$API")"
-  URL="$DL_BASE/$REPO/releases/download/${TAG//\//%2F}/$NAME-$VERSION-darwin-arm64.tar.gz"
+  if [ "$FORGE" = "github" ]; then
+    URL="https://github.com/$REPO/releases/download/${TAG//\//%2F}/$NAME-$VERSION-darwin-arm64.tar.gz"
+  else
+    URL="$(sed -E 's#/api/v1$##' <<<"$API")/$REPO/releases/download/${TAG//\//%2F}/$NAME-$VERSION-darwin-arm64.tar.gz"
+  fi
 else
-  URL="<gitea>/<owner>/<repo>/releases/download/att%2F$NAME%2Fv$VERSION/$NAME-$VERSION-darwin-arm64.tar.gz"
+  URL="https://<host>/<owner>/<repo>/releases/download/att%2F$NAME%2Fv$VERSION/$NAME-$VERSION-darwin-arm64.tar.gz"
 fi
 
 # ---- 待录入元数据 / config url 片段 -------------------------------------------

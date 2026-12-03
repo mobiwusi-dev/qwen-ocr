@@ -55,9 +55,14 @@ cargo build --release
 
 ```bash
 scripts/release.sh                          # 构建 + 打包 + sha256 + 打印录入元数据
-GITEA_TOKEN=xxx scripts/release.sh          # 另外建 Gitea release（tag att/qwen-ocr/v<ver>）并传资产
+GITEA_TOKEN=xxx scripts/release.sh          # 另外建 release（tag att/qwen-ocr/v<ver>）并传资产
 PLUGIN_CONFIG=../moye-plugins/video-ocr/mbws.config.ts scripts/release.sh   # 附带消费插件版本一致性检查
 ```
+
+release API 按 git remote 自动识别双平台：`github.com` → api.github.com /
+uploads.github.com（token 用 GitHub PAT），其余（union 自建 Gitea）→ 同主机
+`/api/v1` + multipart。本仓当前 remote 是
+`github.com:mobiwusi-dev/qwen-ocr`。
 
 流程：release（或直传资产）→ union 附件库页面录入发布单（name/version/entry/
 platform/sha256，填 source_repo/source_ref 出处供审计）→ 平台审批上架 → 消费插件
