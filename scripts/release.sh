@@ -92,22 +92,43 @@ if [ -n "${GITEA_TOKEN:-}" ]; then
   fi
   TAG="att/$NAME/v$VERSION"
   auth=(-H "Authorization: token $GITEA_TOKEN")
+  # 响应 id 提取走 JSON 解析：GitHub REST 返回多行 pretty JSON（sed|head 单行假设曾翻车），
+  # Gitea 单行紧凑——python3 两边通吃。
+  release_id_of() { python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])' 2>/dev/null; }
   echo "==> 创建 release ${REPO} tag=${TAG}（${FORGE}）"
   RELEASE_ID="$(curl -fsS -X POST "$API/repos/$REPO/releases" "${auth[@]}" \
     -H "Content-Type: application/json" \
-    -d "{\"tag_name\":\"$TAG\",\"name\":\"$NAME $VERSION\",\"prerelease\":false}" | sed -E 's/.*"id":([0-9]+).*/\1/' | head -1)"
-  if [ -z "$RELEASE_ID" ] || [ "$RELEASE_ID" = *'"'* ]; then
-    echo "release: 建 release 失败（响应里没有 id）" >&2
+    -d "{\"tag_name\":\"$TAG\",\"name\":\"$NAME $VERSION\",\"prerelease\":false}" | release_id_of || true)"
+  if [ -z "$RELEASE_ID" ]; then
+    # 已存在（上次跑了一半 / 手动建过）：按 tag 取回 id 续传
+    RELEASE_ID="$(curl -fsS "$API/repos/$REPO/releases/tags/${TAG//\//%2F}" "${auth[@]}" | release_id_of)"
+  fi
+  if [ -z "$RELEASE_ID" ]; then
+    echo "release: 建/取 release 失败（拿不到 id）" >&2
     exit 1
   fi
+  # 已挂同名资产的跳过（重跑续传场景；注意 tar.gz 非复现构建，重跑会重新打包——
+  # 资产已齐时的正确姿势是升版本号，而不是覆盖）。跳过时把 release 上真实的
+  # sidecar 哈希记下来，录入元数据以它为准（本地产物哈希对不上已上传资产）。
+  ASSET_INDEX="$(curl -fsS "$API/repos/$REPO/releases/$RELEASE_ID/assets" "${auth[@]}" \
+    | python3 -c 'import json,sys; print("\n".join("%s\t%s" % (a["name"], a["browser_download_url"]) for a in json.load(sys.stdin)))' || true)"
   for PLATFORM in ${TARGETS//,/ }; do
     for f in "$DIST/$PLATFORM/$NAME-$VERSION-$PLATFORM.tar.gz" "$DIST/$PLATFORM/$NAME-$VERSION-$PLATFORM.tar.gz.sha256"; do
-      echo "==> 上传资产 $(basename "$f")"
+      base="$(basename "$f")"
+      existing_url="$(grep -F "$base	" <<<"$ASSET_INDEX" | head -1 | cut -f2)"
+      if [ -n "$existing_url" ]; then
+        echo "==> 资产已存在，跳过 $base"
+        if [[ "$base" == *.sha256 ]]; then
+          curl -fsSL "$existing_url" "${auth[@]}" | tr -d '[:space:]' > "$DIST/$PLATFORM/effective.sha" || true
+        fi
+        continue
+      fi
+      echo "==> 上传资产 $base"
       if [ "$FORGE" = "github" ]; then
-        curl -fsS -X POST "https://uploads.github.com/repos/$REPO/releases/$RELEASE_ID/assets?name=$(basename "$f")" \
+        curl -fsS -X POST "https://uploads.github.com/repos/$REPO/releases/$RELEASE_ID/assets?name=$base" \
           "${auth[@]}" -H "Content-Type: application/octet-stream" --data-binary "@$f" >/dev/null
       else
-        curl -fsS -X POST "$API/repos/$REPO/releases/$RELEASE_ID/assets?name=$(basename "$f")" \
+        curl -fsS -X POST "$API/repos/$REPO/releases/$RELEASE_ID/assets?name=$base" \
           "${auth[@]}" -F "attachment=@$f" >/dev/null
       fi
     done
@@ -123,6 +144,12 @@ fi
 
 # ---- 待录入元数据 / config url 片段 -------------------------------------------
 PLATFORM="${TARGETS%%,*}"
+# 录入哈希以 release 上实际资产为准：跳过上传时读回已挂 sidecar，否则用本地构建产物
+if [ -s "$DIST/$PLATFORM/effective.sha" ]; then
+  SHA256="$(cat "$DIST/$PLATFORM/effective.sha")"
+else
+  SHA256="$(cat "$DIST/$PLATFORM/$NAME-$VERSION-$PLATFORM.tar.gz.sha256")"
+fi
 cat <<EOF
 
 ==> 完成。附件库录入页需要的信息：
@@ -130,7 +157,7 @@ cat <<EOF
     version:   $VERSION
     entry:     $NAME
     platform:  $PLATFORM
-    sha256:    $(cat "$DIST/$PLATFORM/$NAME-$VERSION-$PLATFORM.tar.gz.sha256")
+    sha256:    $SHA256
 
 ==> 消费插件 mbws.config.ts url 直链片段（发布到库后可删 url 只留 name/version）：
     url: { "$PLATFORM": "$URL" }
