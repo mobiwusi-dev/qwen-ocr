@@ -1,6 +1,6 @@
 [package]
 name = "qwen-ocr"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "通用附件：本地图片 → 百炼 OCR(qwen-vl-ocr) + VLM 复核(qwen3.8-flash) + base64 预览包"
 

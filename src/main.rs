@@ -4,6 +4,7 @@
 //!   ocr    --images-dir D --out-dir D --report F [--images a,b] [--concurrency N]
 //!   review --images-dir D --boxes-dir D --out-dir D --report F [--images a,b]
 //!   pack   --images-dir D --out-dir D [--max-width 960] [--quality 70]
+//!   scene  --images-dir D --image a --out F --report R（单帧 VLM 分类场景类型，候选见 merge.rs）
 //!
 //! stdout 进度行：`<stem> ok <N>` / `<stem> skip` / `<stem> fail <reason>`，
 //! 结尾 `summary done=N failed=N skipped=N`；报告 JSON {done, failed:[{image,reason}], skipped}。
@@ -316,6 +317,38 @@ fn run_pack(args: &Args) -> Result<Summary> {
     Ok(summary)
 }
 
+// ── scene ─────────────────────────────────────────────────────────────────────
+
+/// 单帧 VLM 场景分类：读图 → qwen3.8-flash 输出场景短语（不设枚举，见 merge.rs）→
+/// 写 {image, scene_type}。结果文件已存在则 skip（断点续跑）；形状不合格 → 整体
+/// 失败，调用方保留人工值。
+fn run_scene(args: &Args) -> Result<Summary> {
+    let images_dir = PathBuf::from(args.require("images-dir")?);
+    let image_stem = args.require("image")?.to_string();
+    let out = PathBuf::from(args.require("out")?);
+    let report = PathBuf::from(args.require("report")?);
+    let mut summary = Summary::default();
+
+    if read_result(&out).is_some() {
+        summary.skipped = 1;
+        log("scene skip");
+    } else {
+        let Some(image_path) = find_image(&images_dir, &image_stem) else {
+            anyhow::bail!("找不到图片：{image_stem}");
+        };
+        let bytes = fs::read(&image_path).map_err(|e| anyhow!("读图失败：{e}"))?;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        let cfg = api::ApiConfig::from_env()?;
+        let content = api::call_vlm(&cfg, &merge::build_scene_prompt(), &b64)?;
+        let guessed = merge::scene_type_of(&merge::extract_json_value(&content)?)?;
+        write_json(&out, &serde_json::json!({ "image": image_stem, "scene_type": guessed }))?;
+        summary.done = 1;
+        log(&format!("scene ok {guessed}"));
+    }
+    write_json(&report, &summary.to_value())?;
+    Ok(summary)
+}
+
 // ── 汇总 ─────────────────────────────────────────────────────────────────────
 
 #[derive(Default)]
@@ -355,7 +388,7 @@ fn main() -> ExitCode {
         return fail(EXIT_USAGE, "缺少子命令；可用：ocr / review / pack");
     };
     if command == "--version" || command == "-v" {
-        log("qwen-ocr 0.1.0");
+        log("qwen-ocr 0.2.0");
         return ExitCode::SUCCESS;
     }
     let rest = &argv[1..];
@@ -363,6 +396,7 @@ fn main() -> ExitCode {
         "ocr" => Args::parse(rest).map_err(|e| (EXIT_USAGE, e)).and_then(|args| run_ocr(&args).map_err(classify_error)),
         "review" => Args::parse(rest).map_err(|e| (EXIT_USAGE, e)).and_then(|args| run_review(&args).map_err(classify_error)),
         "pack" => Args::parse(rest).map_err(|e| (EXIT_USAGE, e)).and_then(|args| run_pack(&args).map_err(classify_error)),
+        "scene" => Args::parse(rest).map_err(|e| (EXIT_USAGE, e)).and_then(|args| run_scene(&args).map_err(classify_error)),
         other => Err((EXIT_USAGE, anyhow!("未知子命令：{other}"))),
     };
     match result {

@@ -95,6 +95,11 @@ pub struct ReviewOutcome {
 
 /// 从模型输出文本抽 JSON（\\{[\\s\\S]*\\}）
 pub fn extract_json(content: &str) -> Result<ReviewVerdict> {
+    Ok(serde_json::from_value(extract_json_value(content)?)?)
+}
+
+/// 同上，但返回原始 Value（scene 分类等非 ReviewVerdict 形状复用）
+pub fn extract_json_value(content: &str) -> Result<serde_json::Value> {
     let start = content.find('{');
     let end = content.rfind('}');
     let (Some(start), Some(end)) = (start, end) else {
@@ -104,6 +109,28 @@ pub fn extract_json(content: &str) -> Result<ReviewVerdict> {
         anyhow::bail!("模型输出里找不到 JSON");
     }
     Ok(serde_json::from_str(&content[start..=end])?)
+}
+
+// ── scene 分类（单帧 → scene_type 短语）──────────────────────────────────────
+
+/// scene 分类 prompt：不设枚举（采集口径是开放集合：文旅/古建/非遗/地方小吃…），
+/// 用示例引导输出短标签，人工可在面板里改。
+pub fn build_scene_prompt() -> String {
+    "这是一条视频的截帧。请用一个简短的场景类型短语概括画面内容，\
+     例如：文物展示、美食制作、非遗手工艺、古建筑、自然风光、历史讲解、户外实拍等，\
+     也可以是其他更贴切的短语（不超过 10 个字）。\n\
+     只输出 JSON，格式为 {\"scene_type\": \"<短语>\"}，不要输出任何其他内容。"
+        .to_string()
+}
+
+/// 模型输出 → scene_type：只校验形状（非空、≤20 字、单行），不限制词表；
+/// 不合格报错，由调用方保留人工值；长度上限 10 字。
+pub fn scene_type_of(value: &serde_json::Value) -> Result<String> {
+    let guessed = value["scene_type"].as_str().unwrap_or("").trim().to_string();
+    if guessed.is_empty() || guessed.chars().count() > 10 || guessed.contains(['\n', '\r', '"']) {
+        anyhow::bail!("场景分类结果不合形状：\"{guessed}\"");
+    }
+    Ok(guessed)
 }
 
 /// 合并：VLM 缺 idx → 保框；keep=false → 弃框；text 空 → 回退原 text；
@@ -169,6 +196,25 @@ mod tests {
         assert!(prompt.contains("720x1280"));
         assert!(prompt.contains("河南博物院"));
         assert!(prompt.contains("输出格式"));
+    }
+
+    #[test]
+    fn scene_helpers() {
+        // prompt：示例引导 + JSON 输出约定，不设枚举
+        let prompt = build_scene_prompt();
+        assert!(prompt.contains("文物展示"));
+        assert!(prompt.contains("\"scene_type\""));
+        assert!(!prompt.contains("只能从以下候选"));
+        // 形状校验：合法短语通过；空/超长/换行报错（词表不限）
+        let value = serde_json::json!({ "scene_type": "非遗手工艺" });
+        assert_eq!(scene_type_of(&value).unwrap(), "非遗手工艺");
+        assert!(scene_type_of(&serde_json::json!({ "scene_type": "  " })).is_err());
+        assert!(scene_type_of(&serde_json::json!({ "scene_type": "一个特别特别特别特别长的场景描述" })).is_err());
+        assert!(scene_type_of(&serde_json::json!({ "scene_type": "a\nb" })).is_err());
+        assert!(scene_type_of(&serde_json::json!({})).is_err());
+        // 模型输出抽原始 JSON（非 ReviewVerdict 形状）
+        let raw = extract_json_value("前置说明 {\"scene_type\": \"自然风光\"} 结尾").unwrap();
+        assert_eq!(raw["scene_type"].as_str().unwrap(), "自然风光");
     }
 
     #[test]

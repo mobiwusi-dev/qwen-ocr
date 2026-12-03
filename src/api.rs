@@ -122,19 +122,34 @@ fn truncate(text: &str, max: usize) -> String {
     }
 }
 
+/// OCR 附带文字提示（需求口径）：繁体不转简体，古文按从右至左、从上至下阅读顺序输出。
+/// env QWEN_OCR_TEXT_PROMPT 可整体覆盖（留空字符串则不发送提示）。
+pub fn ocr_text_prompt() -> Option<String> {
+    match std::env::var("QWEN_OCR_TEXT_PROMPT") {
+        Ok(value) => (!value.trim().is_empty()).then(|| value.trim().to_string()),
+        Err(_) => Some(
+            "繁体字不转为简体，古文牌匾，楹联，碑文，需按古文阅读顺序（从右至左、从上至下）输出".to_string(),
+        ),
+    }
+}
+
 /// 一次 OCR 调用：返回 (words_info 数组原始项, width/height 由调用方给)
 pub fn call_ocr(cfg: &ApiConfig, image_b64: &str) -> Result<Vec<OcrWord>> {
+    let mut content = vec![serde_json::json!({
+        "image": format!("data:image/jpeg;base64,{image_b64}"),
+        "min_pixels": 3072,
+        "max_pixels": 8388608,
+        "enable_rotate": false
+    })];
+    if let Some(prompt) = ocr_text_prompt() {
+        content.push(serde_json::json!({ "type": "text", "text": prompt }));
+    }
     let body = serde_json::json!({
         "model": cfg.ocr_model,
         "input": {
             "messages": [{
                 "role": "user",
-                "content": [{
-                    "image": format!("data:image/jpeg;base64,{image_b64}"),
-                    "min_pixels": 3072,
-                    "max_pixels": 8388608,
-                    "enable_rotate": false
-                }]
+                "content": content
             }]
         },
         "parameters": { "ocr_options": { "task": "advanced_recognition" } }
