@@ -1,0 +1,380 @@
+//! qwen-ocr 附件入口。CLI 只认「图片目录」，不含视频/帧语义（跨项目通用）。
+//!
+//! 子命令：
+//!   ocr    --images-dir D --out-dir D --report F [--images a,b] [--concurrency N]
+//!   review --images-dir D --boxes-dir D --out-dir D --report F [--images a,b]
+//!   pack   --images-dir D --out-dir D [--max-width 960] [--quality 70]
+//!
+//! stdout 进度行：`<stem> ok <N>` / `<stem> skip` / `<stem> fail <reason>`，
+//! 结尾 `summary done=N failed=N skipped=N`；报告 JSON {done, failed:[{image,reason}], skipped}。
+//! 退出码：usage=1 read=2 decode=3 api=4 write=5；stderr 行 `qwen-ocr: <message> (<code>)`。
+
+mod api;
+mod merge;
+
+use anyhow::{anyhow, Result};
+use base64::Engine as _;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+const EXIT_USAGE: u8 = 1;
+const EXIT_READ: u8 = 2;
+const EXIT_DECODE: u8 = 3;
+const EXIT_API: u8 = 4;
+const EXIT_WRITE: u8 = 5;
+
+fn fail(code: u8, message: &str) -> ExitCode {
+    let _ = writeln!(std::io::stderr(), "qwen-ocr: {message} ({code})");
+    ExitCode::from(code)
+}
+
+fn log(text: &str) {
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{text}");
+}
+
+// ── CLI ──────────────────────────────────────────────────────────────────────
+
+struct Args(std::collections::HashMap<String, String>);
+
+impl Args {
+    fn parse(argv: &[String]) -> Result<Self> {
+        let mut map = std::collections::HashMap::new();
+        let mut index = 0;
+        while index < argv.len() {
+            let token = &argv[index];
+            if !token.starts_with("--") {
+                anyhow::bail!("无法识别的参数：{token}");
+            }
+            let next = argv.get(index + 1);
+            if let Some(value) = next.filter(|v| !v.starts_with("--")) {
+                map.insert(token[2..].to_string(), value.clone());
+                index += 2;
+            } else {
+                map.insert(token[2..].to_string(), String::new());
+                index += 1;
+            }
+        }
+        Ok(Args(map))
+    }
+
+    fn require(&self, name: &str) -> Result<&str> {
+        self.0
+            .get(name)
+            .map(|s| s.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow!("缺少 --{name}"))
+    }
+
+    fn optional(&self, name: &str) -> Option<&str> {
+        self.0.get(name).map(|s| s.as_str()).filter(|s| !s.is_empty())
+    }
+}
+
+fn list_images(images_dir: &Path, only: Option<&str>) -> Result<Vec<String>> {
+    let mut stems: Vec<String> = fs::read_dir(images_dir)
+        .map_err(|e| anyhow!("读图片目录失败 {}: {e}", images_dir.display()))?
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| {
+            let lower = name.to_lowercase();
+            lower.ends_with(".jpg") || lower.ends_with(".jpeg") || lower.ends_with(".png") || lower.ends_with(".webp")
+        })
+        .map(|name| {
+            let stem = name
+                .strip_suffix(".jpg")
+                .or_else(|| name.strip_suffix(".jpeg"))
+                .or_else(|| name.strip_suffix(".png"))
+                .or_else(|| name.strip_suffix(".webp"))
+                .unwrap_or(&name);
+            stem.to_string()
+        })
+        .collect();
+    stems.sort();
+    if let Some(only) = only {
+        let filter: std::collections::HashSet<&str> = only.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+        stems.retain(|stem| filter.contains(stem.as_str()));
+    }
+    Ok(stems)
+}
+
+fn find_image(images_dir: &Path, stem: &str) -> Option<PathBuf> {
+    for ext in [".jpg", ".jpeg", ".png", ".webp"] {
+        let path = images_dir.join(format!("{stem}{ext}"));
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn image_size(path: &Path) -> Result<(i64, i64)> {
+    let reader = image::ImageReader::open(path).map_err(|e| anyhow!("打开图片失败：{e}"))?;
+    let (width, height) = reader
+        .into_dimensions()
+        .map_err(|e| anyhow!("读取图片尺寸失败：{e}"))?;
+    Ok((width as i64, height as i64))
+}
+
+fn write_json(path: &Path, value: &serde_json::Value) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path, serde_json::to_string_pretty(value)?)?;
+    Ok(())
+}
+
+fn read_result(path: &Path) -> Option<serde_json::Value> {
+    fs::read_to_string(path).ok().and_then(|text| serde_json::from_str(&text).ok())
+}
+
+// ── ocr ──────────────────────────────────────────────────────────────────────
+
+fn run_ocr(args: &Args) -> Result<Summary> {
+    let images_dir = PathBuf::from(args.require("images-dir")?);
+    let out_dir = PathBuf::from(args.require("out-dir")?);
+    let report = PathBuf::from(args.require("report")?);
+    let concurrency: usize = args.optional("concurrency").and_then(|v| v.parse().ok()).unwrap_or(3).clamp(1, 16);
+    fs::create_dir_all(&out_dir)?;
+
+    let cfg = api::ApiConfig::from_env()?;
+    let stems = list_images(&images_dir, args.optional("images"))?;
+    let mut summary = Summary::default();
+
+    let queue = std::sync::Mutex::new(Vec::from_iter(stems.iter().cloned()));
+    let failed = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..concurrency {
+            scope.spawn(|| loop {
+                let stem = {
+                    let mut guard = queue.lock().unwrap();
+                    guard.pop()
+                };
+                let Some(stem) = stem else { break };
+
+                let out_path = out_dir.join(format!("{stem}.json"));
+                if read_result(&out_path).is_some() {
+                    log(&format!("{stem} skip"));
+                    continue;
+                }
+                let Some(image_path) = find_image(&images_dir, &stem) else {
+                    failed.lock().unwrap().push((stem.clone(), "image not found".into()));
+                    log(&format!("{stem} fail image not found"));
+                    continue;
+                };
+                match ocr_one(&cfg, &image_path) {
+                    Ok(boxes) => {
+                        let value = serde_json::json!({ "image": stem, "boxes": boxes });
+                        if let Err(err) = write_json(&out_path, &value) {
+                            failed.lock().unwrap().push((stem.clone(), err.to_string()));
+                            log(&format!("{stem} fail {err}"));
+                            continue;
+                        }
+                        log(&format!("{stem} ok {}", boxes.len()));
+                    }
+                    Err(err) => {
+                        failed.lock().unwrap().push((stem.clone(), err.to_string()));
+                        log(&format!("{stem} fail {err}"));
+                    }
+                }
+            });
+        }
+    });
+
+    let done = stems.len() - failed.lock().unwrap().len();
+    summary.done = done;
+    summary.failed = failed.into_inner().unwrap();
+    summary.skipped = 0;
+    write_json(&report, &summary.to_value())?;
+    Ok(summary)
+}
+
+/// 一次图片 OCR：读盘 → base64 → API → 8 点转 bbox（口径见 merge）
+fn ocr_one(cfg: &api::ApiConfig, image_path: &Path) -> Result<Vec<merge::Box>> {
+    let bytes = fs::read(image_path).map_err(|e| anyhow!("读图失败：{e}"))?;
+    let (width, height) = image_size(image_path)?;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    let words = api::call_ocr(cfg, &b64)?;
+    let mut boxes = Vec::new();
+    for word in words {
+        let Some(bbox) = merge::polygon_to_bbox(&word.location, width, height) else {
+            continue;
+        };
+        let polygon: Vec<i64> = word.location.iter().map(|v| v.round() as i64).collect();
+        boxes.push(merge::Box {
+            text: word.text,
+            bbox,
+            polygon,
+            is_subtitle: false,
+            source: merge::OCR_SOURCE.into(),
+        });
+    }
+    Ok(boxes)
+}
+
+// ── review ───────────────────────────────────────────────────────────────────
+
+fn run_review(args: &Args) -> Result<Summary> {
+    let images_dir = PathBuf::from(args.require("images-dir")?);
+    let boxes_dir = PathBuf::from(args.require("boxes-dir")?);
+    let out_dir = PathBuf::from(args.require("out-dir")?);
+    let report = PathBuf::from(args.require("report")?);
+    fs::create_dir_all(&out_dir)?;
+
+    let cfg = api::ApiConfig::from_env()?;
+    let stems = list_images(&images_dir, args.optional("images"))?;
+    let mut summary = Summary::default();
+
+    for stem in &stems {
+        let out_path = out_dir.join(format!("{stem}.json"));
+        if read_result(&out_path).is_some() {
+            summary.skipped += 1;
+            log(&format!("{stem} skip"));
+            continue;
+        }
+        let Some(ocr) = read_result(&boxes_dir.join(format!("{stem}.json"))) else {
+            summary.failed.push((stem.clone(), "ocr result missing".into()));
+            log(&format!("{stem} fail ocr result missing"));
+            continue;
+        };
+        let Some(image_path) = find_image(&images_dir, stem) else {
+            summary.failed.push((stem.clone(), "image not found".into()));
+            log(&format!("{stem} fail image not found"));
+            continue;
+        };
+        let boxes: Vec<merge::Box> = serde_json::from_value(ocr["boxes"].clone()).unwrap_or_default();
+        match review_one(&cfg, &image_path, boxes) {
+            Ok(outcome) => {
+                let value = serde_json::json!({
+                    "image": stem,
+                    "boxes": outcome.boxes,
+                    "light": outcome.light,
+                    "mohu": outcome.mohu,
+                    "tiny_or_angle": outcome.tiny_or_angle,
+                });
+                write_json(&out_path, &value)?;
+                summary.done += 1;
+                log(&format!("{stem} ok"));
+            }
+            Err(err) => {
+                summary.failed.push((stem.clone(), err.to_string()));
+                log(&format!("{stem} fail {err}"));
+            }
+        }
+    }
+    write_json(&report, &summary.to_value())?;
+    Ok(summary)
+}
+
+fn review_one(cfg: &api::ApiConfig, image_path: &Path, boxes: Vec<merge::Box>) -> Result<merge::ReviewOutcome> {
+    let (width, height) = image_size(image_path)?;
+    let bytes = fs::read(image_path).map_err(|e| anyhow!("读图失败：{e}"))?;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    let prompt = merge::build_review_prompt(width, height, &boxes);
+    let content = api::call_vlm(cfg, &prompt, &b64)?;
+    let verdict = merge::extract_json(&content)?;
+    Ok(merge::merge_review(boxes, &verdict, width, height))
+}
+
+// ── pack ─────────────────────────────────────────────────────────────────────
+
+fn run_pack(args: &Args) -> Result<Summary> {
+    let images_dir = PathBuf::from(args.require("images-dir")?);
+    let out_dir = PathBuf::from(args.require("out-dir")?);
+    let max_width: u32 = args.optional("max-width").and_then(|v| v.parse().ok()).unwrap_or(960);
+    let quality: u8 = args.optional("quality").and_then(|v| v.parse().ok()).unwrap_or(70);
+    fs::create_dir_all(&out_dir)?;
+
+    let stems = list_images(&images_dir, args.optional("images"))?;
+    let mut summary = Summary::default();
+    for stem in &stems {
+        let Some(image_path) = find_image(&images_dir, stem) else {
+            anyhow::bail!("找不到图片：{stem}");
+        };
+        let img = image::ImageReader::open(&image_path)
+            .map_err(|e| anyhow!("打开图片失败：{e}"))?
+            .decode()
+            .map_err(|e| anyhow!("解码图片失败：{e}"))?;
+        let scaled = if img.width() > max_width {
+            let ratio = max_width as f32 / img.width() as f32;
+            let height = ((img.height() as f32 * ratio).round() as u32).max(1);
+            img.resize_exact(max_width, height, image::imageops::FilterType::Triangle)
+        } else {
+            img
+        };
+        let mut jpeg = Vec::new();
+        let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, quality);
+        scaled.write_with_encoder(encoder).map_err(|e| anyhow!("编码 JPEG 失败：{e}"))?;
+        let data_url = format!("data:image/jpeg;base64,{}", base64::engine::general_purpose::STANDARD.encode(jpeg));
+        fs::write(out_dir.join(format!("{stem}.txt")), data_url)?;
+        summary.done += 1;
+        log(&format!("{stem} ok"));
+    }
+    log(&format!("summary done={} failed=0 skipped=0", summary.done));
+    Ok(summary)
+}
+
+// ── 汇总 ─────────────────────────────────────────────────────────────────────
+
+#[derive(Default)]
+struct Summary {
+    done: usize,
+    failed: Vec<(String, String)>,
+    skipped: usize,
+}
+
+impl Summary {
+    fn to_value(&self) -> serde_json::Value {
+        serde_json::json!({
+            "done": self.done,
+            "failed": self.failed.iter().map(|(image, reason)| serde_json::json!({ "image": image, "reason": reason })).collect::<Vec<_>>(),
+            "skipped": self.skipped,
+        })
+    }
+}
+
+/// 整次运行中止时的退出码归类：读盘类 → 2，解码类 → 3，API/key 类 → 4，写盘类 → 5
+fn classify_error(err: anyhow::Error) -> (u8, anyhow::Error) {
+    let message = err.to_string();
+    if message.contains("API key") || message.contains("HTTP") || message.contains("解析 API") {
+        (EXIT_API, err)
+    } else if message.contains("解码") || message.contains("尺寸") {
+        (EXIT_DECODE, err)
+    } else if message.contains("写") {
+        (EXIT_WRITE, err)
+    } else {
+        (EXIT_READ, err)
+    }
+}
+
+fn main() -> ExitCode {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let Some(command) = argv.first() else {
+        return fail(EXIT_USAGE, "缺少子命令；可用：ocr / review / pack");
+    };
+    if command == "--version" || command == "-v" {
+        log("qwen-ocr 0.1.0");
+        return ExitCode::SUCCESS;
+    }
+    let rest = &argv[1..];
+    let result = match command.as_str() {
+        "ocr" => Args::parse(rest).map_err(|e| (EXIT_USAGE, e)).and_then(|args| run_ocr(&args).map_err(classify_error)),
+        "review" => Args::parse(rest).map_err(|e| (EXIT_USAGE, e)).and_then(|args| run_review(&args).map_err(classify_error)),
+        "pack" => Args::parse(rest).map_err(|e| (EXIT_USAGE, e)).and_then(|args| run_pack(&args).map_err(classify_error)),
+        other => Err((EXIT_USAGE, anyhow!("未知子命令：{other}"))),
+    };
+    match result {
+        Ok(summary) => {
+            log(&format!(
+                "summary done={} failed={} skipped={}",
+                summary.done,
+                summary.failed.len(),
+                summary.skipped
+            ));
+            ExitCode::SUCCESS
+        }
+        Err((code, err)) => fail(code, &err.to_string()),
+    }
+}

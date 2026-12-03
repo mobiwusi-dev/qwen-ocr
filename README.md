@@ -1,0 +1,68 @@
+# qwen-ocr（moye 附件）
+
+通用「本地图片目录 → 百炼 OCR / VLM 复核 / 预览包」执行器，moye/mbws 插件体系的
+**自研附件**。不含任何视频/帧语义——CLI 只认图片目录（stem = 文件名去扩展名），
+任何需要「图片 → 文字区域」的插件都可复用（首个消费者：moye-plugins/video-ocr
+视频文字标注）。
+
+| 项 | 值 |
+| --- | --- |
+| 附件名 | `qwen-ocr` |
+| 版本 | Cargo.toml（附件库 name@version 不可覆写，重发必须升版本） |
+| entry | 包根的 `qwen-ocr` 二进制 |
+| 平台 | darwin-arm64（起步）；跨平台 `TARGETS=darwin-arm64,darwin-x64 scripts/release.sh` |
+| 语言/依赖 | Rust（reqwest blocking + rustls / serde / image / base64 / anyhow），零 ffmpeg 依赖 |
+
+## 子命令
+
+| 子命令 | 参数 | 产物 |
+| --- | --- | --- |
+| `ocr` | `--images-dir D --out-dir D --report F [--images a,b] [--concurrency N(3)]` | 每图 `<out-dir>/<stem>.json`：`{image, boxes:[{text, bbox:[x_min,y_min,x_max,y_max], polygon:[8], is_subtitle, source:"ocr"}]}` |
+| `review` | `--images-dir D --boxes-dir D --out-dir D --report F [--images a,b]` | 每图 `{image, boxes(合并后), light, mohu, tiny_or_angle}`（VLM keep=false 弃框、text 纠错、is_subtitle 缺省几何兜底 y_min≥0.72h） |
+| `pack` | `--images-dir D --out-dir D [--max-width 960] [--quality 70]` | 每图 `<out-dir>/<stem>.txt`：`data:image/jpeg;base64,...`（规避 job.read 4MB 上限） |
+
+- stdout 进度行：`<stem> ok <N框>` / `<stem> skip`（已有合法结果，断点续跑）/
+  `<stem> fail <reason>`，结尾 `summary done=N failed=N skipped=N`；报告 JSON
+  `{done, failed:[{image,reason}], skipped}`。
+- 退出码：`usage=1 read=2 decode=3 api=4 write=5`；stderr 行 `qwen-ocr: <message> (<code>)`。
+- 8 点 → bbox 口径：奇偶位取横纵、round、min 钳 0、max 钳画布（≤0 不封顶）、
+  退化框/空文本丢弃。消费插件 TS 侧同口径（video-ocr `src/shared/qwenOcr.ts`），改这边要同步那边。
+
+## API 与环境变量
+
+- OCR 走 DashScope 原生 multimodal-generation（同主机 netloc 拼
+  `/api/v1/services/aigc/multimodal-generation/generation`），model 默认 `qwen-vl-ocr`，
+  `ocr_options.task=advanced_recognition`，min_pixels 3072 / max_pixels 8388608；
+- VLM 走同主机 OpenAI 兼容 `/chat/completions`，model 默认 `qwen3.8-flash`
+  （temperature 0 / max_tokens 1024 / enable_thinking false）；
+- 重试 4 次（HTTP 429/5xx + 连接/超时），退避 1/2/4s，单请求超时 120s；
+- env：`QWEN_OCR_API_KEY`（fallback `DASHSCOPE_API_KEY` / `BAILIAN_API_KEY`——宿主经
+  manifest `credentials` 声明注入）、`QWEN_OCR_BASE_URL`、`QWEN_OCR_MODEL`、`QWEN_VLM_MODEL`、
+  `QWEN_OCR_CONCURRENCY`。
+- 已实测：百炼 MaaS 上 `qwen-vl-ocr` 可用、`qwen3.5-ocr` 报 Model not exist。
+
+## 开发
+
+```bash
+cargo test          # 6 例：prompt 组装 / bbox 转换 / 合并逻辑 / 退避序列 / CLI 解析
+cargo build --release
+```
+
+插件仓里的 dev 替身（macOS Vision OCR，无 key 可跑）在
+`moye-plugins/video-ocr/scripts/dev/mock-qwen-ocr.mjs`，与本仓 CLI 契约同形。
+
+## 发布（附件交付）
+
+```bash
+scripts/release.sh                          # 构建 + 打包 + sha256 + 打印录入元数据
+GITEA_TOKEN=xxx scripts/release.sh          # 另外建 Gitea release（tag att/qwen-ocr/v<ver>）并传资产
+PLUGIN_CONFIG=../moye-plugins/video-ocr/mbws.config.ts scripts/release.sh   # 附带消费插件版本一致性检查
+```
+
+流程：release（或直传资产）→ union 附件库页面录入发布单（name/version/entry/
+platform/sha256，填 source_repo/source_ref 出处供审计）→ 平台审批上架 → 消费插件
+`pnpm build` 可过。附件未上架期间，插件仓本地自检用
+`MBWS_BUILD_ALLOW_UNRESOLVED_ATTACHMENTS=1 pnpm build`（SDK 0.5.2+ 逃生门）。
+
+**版本规则**：附件库 name@version 不可覆写——任何修正都升 Cargo.toml 版本号再发，
+并同步消费插件的 `attachments` 声明（可用 `PLUGIN_CONFIG=` 自查）。

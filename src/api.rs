@@ -1,0 +1,226 @@
+//! 百炼 API 客户端：OCR 走 DashScope 原生 multimodal-generation（非 OpenAI 兼容），
+//! VLM 走同主机 OpenAI 兼容 /chat/completions。请求/响应/重试口径移植 refs。
+//!
+//! 配置（环境变量，宿主注入；dev 下继承本地 shell）：
+//!   QWEN_OCR_API_KEY（fallback DASHSCOPE_API_KEY / BAILIAN_API_KEY）
+//!   QWEN_OCR_BASE_URL（默认 refs 同款 MaaS compatible-mode/v1）
+//!   QWEN_OCR_MODEL（默认 qwen-vl-ocr）/ QWEN_VLM_MODEL（默认 qwen3.8-flash）
+
+use anyhow::{anyhow, Context, Result};
+use std::time::Duration;
+
+pub const DEFAULT_BASE_URL: &str = "https://llm-1sqazeedbwiy8kgb.cn-beijing.maas.aliyuncs.com/compatible-mode/v1";
+pub const DEFAULT_OCR_MODEL: &str = "qwen-vl-ocr";
+pub const DEFAULT_VLM_MODEL: &str = "qwen3.8-flash";
+
+const RETRY_ATTEMPTS: u32 = 4;
+const RETRYABLE_STATUS: [u16; 5] = [429, 500, 502, 503, 504];
+
+#[derive(Debug, Clone)]
+pub struct ApiConfig {
+    pub api_key: String,
+    pub base_url: String,
+    pub ocr_model: String,
+    pub vlm_model: String,
+}
+
+impl ApiConfig {
+    pub fn from_env() -> Result<Self> {
+        let api_key = env_first(&["QWEN_OCR_API_KEY", "DASHSCOPE_API_KEY", "BAILIAN_API_KEY"])
+            .ok_or_else(|| anyhow!("缺少 API key 环境变量（QWEN_OCR_API_KEY / DASHSCOPE_API_KEY / BAILIAN_API_KEY）"))?;
+        Ok(ApiConfig {
+            api_key,
+            base_url: std::env::var("QWEN_OCR_BASE_URL").unwrap_or_else(|_| DEFAULT_BASE_URL.into()),
+            ocr_model: std::env::var("QWEN_OCR_MODEL").unwrap_or_else(|_| DEFAULT_OCR_MODEL.into()),
+            vlm_model: std::env::var("QWEN_VLM_MODEL").unwrap_or_else(|_| DEFAULT_VLM_MODEL.into()),
+        })
+    }
+
+    /// OCR 端点：同主机（保留 scheme+netloc）拼 DashScope 原生路径
+    pub fn ocr_url(&self) -> String {
+        let trimmed = self.base_url.trim_end_matches('/');
+        if let Some(idx) = trimmed.find("://") {
+            if let Some(slash) = trimmed[idx + 3..].find('/') {
+                let (netloc, _) = trimmed.split_at(idx + 3 + slash);
+                return format!("{netloc}/api/v1/services/aigc/multimodal-generation/generation");
+            }
+        }
+        format!("{trimmed}/api/v1/services/aigc/multimodal-generation/generation")
+    }
+
+    pub fn vlm_url(&self) -> String {
+        format!("{}/chat/completions", self.base_url.trim_end_matches('/'))
+    }
+}
+
+fn env_first(names: &[&str]) -> Option<String> {
+    names
+        .iter()
+        .filter_map(|name| std::env::var(name).ok())
+        .map(|value| value.trim().to_string())
+        .find(|value| !value.is_empty())
+}
+
+/// 退避序列：2^attempt（1/2/4 秒）
+pub fn backoff_delay(attempt: u32) -> Duration {
+    Duration::from_secs(2u64.pow(attempt))
+}
+
+fn client() -> Result<reqwest::blocking::Client> {
+    reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(120))
+        .connect_timeout(Duration::from_secs(20))
+        .build()
+        .context("构建 HTTP 客户端失败")
+}
+
+/// 4 次尝试：可重试状态码 / 连接超时；返回最后一次错误文本
+fn request_with_retry(url: &str, api_key: &str, body: &serde_json::Value) -> Result<serde_json::Value> {
+    let client = client()?;
+    let mut last_error = String::from("未尝试");
+    for attempt in 0..RETRY_ATTEMPTS {
+        let response = client
+            .post(url)
+            .bearer_auth(api_key)
+            .json(body)
+            .header("allow_redirects", "false")
+            .send();
+        match response {
+            Ok(resp) => {
+                let status = resp.status();
+                if RETRYABLE_STATUS.contains(&status.as_u16()) {
+                    last_error = format!("HTTP {status}");
+                    if attempt + 1 < RETRY_ATTEMPTS {
+                        std::thread::sleep(backoff_delay(attempt));
+                        continue;
+                    }
+                    return Err(anyhow!("API 重试后仍失败：HTTP {status}"));
+                }
+                if !status.is_success() {
+                    let text = resp.text().unwrap_or_default();
+                    return Err(anyhow!("API HTTP {status}：{}", truncate(&text, 200)));
+                }
+                return resp.json::<serde_json::Value>().context("解析 API 响应失败");
+            }
+            Err(err) => {
+                last_error = err.to_string();
+                if attempt + 1 < RETRY_ATTEMPTS {
+                    std::thread::sleep(backoff_delay(attempt));
+                    continue;
+                }
+            }
+        }
+    }
+    Err(anyhow!("API 重试后仍失败：{last_error}"))
+}
+
+fn truncate(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        text.to_string()
+    } else {
+        format!("{}…", &text[..max])
+    }
+}
+
+/// 一次 OCR 调用：返回 (words_info 数组原始项, width/height 由调用方给)
+pub fn call_ocr(cfg: &ApiConfig, image_b64: &str) -> Result<Vec<OcrWord>> {
+    let body = serde_json::json!({
+        "model": cfg.ocr_model,
+        "input": {
+            "messages": [{
+                "role": "user",
+                "content": [{
+                    "image": format!("data:image/jpeg;base64,{image_b64}"),
+                    "min_pixels": 3072,
+                    "max_pixels": 8388608,
+                    "enable_rotate": false
+                }]
+            }]
+        },
+        "parameters": { "ocr_options": { "task": "advanced_recognition" } }
+    });
+
+    let value = request_with_retry(&cfg.ocr_url(), &cfg.api_key, &body)?;
+    let output = &value["output"];
+    let choices = output["choices"]
+        .as_array()
+        .ok_or_else(|| anyhow!("OCR 响应缺少 output.choices"))?;
+    let first = choices.first().ok_or_else(|| anyhow!("OCR 响应 choices 为空"))?;
+    let finish = first["finish_reason"].as_str().unwrap_or("stop");
+    if finish != "stop" && !finish.is_empty() {
+        anyhow::bail!("OCR finish_reason={finish}");
+    }
+    let content = first["message"]["content"]
+        .as_array()
+        .ok_or_else(|| anyhow!("OCR 响应缺少 message.content"))?;
+    let mut words = Vec::new();
+    for block in content {
+        let infos = block["ocr_result"]["words_info"].as_array();
+        for info in infos.into_iter().flatten() {
+            let text = info["text"].as_str().unwrap_or("").to_string();
+            let location: Vec<f64> = info["location"]
+                .as_array()
+                .map(|arr| arr.iter().filter_map(|v| v.as_f64()).collect())
+                .unwrap_or_default();
+            if text.trim().is_empty() || location.len() < 8 {
+                continue;
+            }
+            words.push(OcrWord { text, location });
+        }
+    }
+    Ok(words)
+}
+
+#[derive(Debug, Clone)]
+pub struct OcrWord {
+    pub text: String,
+    /// 8 点 [x1,y1,x2,y2,...]
+    pub location: Vec<f64>,
+}
+
+/// 一次 VLM 复核调用：返回模型输出文本（choices[0].message.content）
+pub fn call_vlm(cfg: &ApiConfig, prompt: &str, image_b64: &str) -> Result<String> {
+    let body = serde_json::json!({
+        "model": cfg.vlm_model,
+        "temperature": 0.0,
+        "max_tokens": 1024,
+        "enable_thinking": false,
+        "messages": [{
+            "role": "user",
+            "content": [
+                { "type": "text", "text": prompt },
+                { "type": "image_url", "image_url": { "url": format!("data:image/jpeg;base64,{image_b64}") } }
+            ]
+        }]
+    });
+
+    let value = request_with_retry(&cfg.vlm_url(), &cfg.api_key, &body)?;
+    let content = value["choices"][0]["message"]["content"]
+        .as_str()
+        .ok_or_else(|| anyhow!("VLM 响应缺少 message.content"))?;
+    Ok(content.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ocr_url_derives_from_base_host() {
+        let cfg = ApiConfig {
+            api_key: "k".into(),
+            base_url: "https://host.example/compatible-mode/v1".into(),
+            ocr_model: "m".into(),
+            vlm_model: "m".into(),
+        };
+        assert_eq!(cfg.ocr_url(), "https://host.example/api/v1/services/aigc/multimodal-generation/generation");
+        assert_eq!(cfg.vlm_url(), "https://host.example/compatible-mode/v1/chat/completions");
+    }
+
+    #[test]
+    fn backoff_sequence_is_1_2_4() {
+        assert_eq!(backoff_delay(0), Duration::from_secs(1));
+        assert_eq!(backoff_delay(1), Duration::from_secs(2));
+        assert_eq!(backoff_delay(2), Duration::from_secs(4));
+    }
+}
