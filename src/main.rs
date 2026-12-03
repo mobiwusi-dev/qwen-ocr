@@ -388,7 +388,7 @@ fn main() -> ExitCode {
         return fail(EXIT_USAGE, "缺少子命令；可用：ocr / review / pack");
     };
     if command == "--version" || command == "-v" {
-        log("qwen-ocr 0.2.0");
+        log("qwen-ocr 0.2.1");
         return ExitCode::SUCCESS;
     }
     let rest = &argv[1..];
