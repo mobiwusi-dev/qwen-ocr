@@ -44,16 +44,39 @@ if [ -n "${PLUGIN_CONFIG:-}" ]; then
 fi
 
 TARGETS="${TARGETS:-darwin-arm64}"
+FIRST_PLATFORM="${TARGETS%%,*}"
 DIST="$ROOT/dist"
 rm -rf "$DIST"; mkdir -p "$DIST"
 
-echo "==> cargo build --release"
-(cd "$ROOT" && cargo build --release)
+# 附件平台 → rust target triple（统一走 --target 交叉/本机同构，产物路径整齐）
+platform_triple() {
+  case "$1" in
+    darwin-arm64) echo "aarch64-apple-darwin" ;;
+    darwin-x64) echo "x86_64-apple-darwin" ;;
+    win-x64) echo "x86_64-pc-windows-gnu" ;;
+    linux-x64) echo "x86_64-unknown-linux-gnu" ;;
+    *) return 1 ;;
+  esac
+}
+# win 的入口文件名：宿主按 entry 字面名解析（不自动补 .exe），包内与录入都要带 .exe
+platform_entry() {
+  case "$1" in
+    win-*) echo "$NAME.exe" ;;
+    *) echo "$NAME" ;;
+  esac
+}
 
 for PLATFORM in ${TARGETS//,/ }; do
+  TRIPLE="$(platform_triple "$PLATFORM")" || { echo "release: 不认识的平台 $PLATFORM" >&2; exit 1; }
+  ENTRY="$(platform_entry "$PLATFORM")"
+  echo "==> cargo build --release --target ${TRIPLE} (${PLATFORM}, entry=${ENTRY})"
+  (cd "$ROOT" && cargo build --release --target "$TRIPLE")
+
   PKG_DIR="$DIST/$PLATFORM/pkg"
   mkdir -p "$PKG_DIR"
-  cp "$ROOT/target/release/$NAME" "$PKG_DIR/"
+  # gnu 交叉产物无 .exe 后缀，统一按平台 entry 名落包
+  cp "$ROOT/target/$TRIPLE/release/$NAME$( [[ $PLATFORM == win-* ]] && echo .exe )" "$PKG_DIR/$ENTRY"
+  chmod +x "$PKG_DIR/$ENTRY"
   ASSET="$DIST/$PLATFORM/$NAME-$VERSION-$PLATFORM.tar.gz"
   tar czf "$ASSET" -C "$PKG_DIR" .
   SHASUM="$(shasum -a 256 "$ASSET" | cut -d' ' -f1)"
@@ -87,7 +110,7 @@ if [ -n "${GITEA_TOKEN:-}" ]; then
   API="${GITEA_API:-$API_DEFAULT}"
   REPO="${GITEA_REPO:-$(detect_repo)}"
   if [ -z "$API" ] || [ -z "$REPO" ]; then
-    echo "release: 推导不出 API/仓库（remote=$git_remote），请显式传 GITEA_API / GITEA_REPO" >&2
+    echo "release: 推导不出 API/仓库（remote=${git_remote}），请显式传 GITEA_API / GITEA_REPO" >&2
     exit 1
   fi
   TAG="att/$NAME/v$VERSION"
@@ -113,16 +136,30 @@ if [ -n "${GITEA_TOKEN:-}" ]; then
   ASSET_INDEX="$(curl -fsS "$API/repos/$REPO/releases/$RELEASE_ID/assets" "${auth[@]}" \
     | python3 -c 'import json,sys; print("\n".join("%s\t%s" % (a["name"], a["browser_download_url"]) for a in json.load(sys.stdin)))' || true)"
   for PLATFORM in ${TARGETS//,/ }; do
+    # 平台内任一资产已挂 → 整平台跳过（tar.gz 非复现构建，补传单个会造成
+    # tar.gz/sidecar 哈希对不上）；sidecar 缺失时明确警告人工处理
+    platform_assets_on_release=0
+    sidecar_on_release=false
     for f in "$DIST/$PLATFORM/$NAME-$VERSION-$PLATFORM.tar.gz" "$DIST/$PLATFORM/$NAME-$VERSION-$PLATFORM.tar.gz.sha256"; do
       base="$(basename "$f")"
-      existing_url="$(grep -F "$base	" <<<"$ASSET_INDEX" | head -1 | cut -f2)"
-      if [ -n "$existing_url" ]; then
-        echo "==> 资产已存在，跳过 $base"
+      url_of_file="$(grep -F "$base	" <<<"$ASSET_INDEX" | head -1 | cut -f2 || true)"
+      if [ -n "$url_of_file" ]; then
+        platform_assets_on_release=$((platform_assets_on_release + 1))
         if [[ "$base" == *.sha256 ]]; then
-          curl -fsSL "$existing_url" "${auth[@]}" | tr -d '[:space:]' > "$DIST/$PLATFORM/effective.sha" || true
+          sidecar_on_release=true
+          curl -fsSL "$url_of_file" "${auth[@]}" | tr -d '[:space:]' > "$DIST/$PLATFORM/effective.sha" || true
         fi
-        continue
       fi
+    done
+    if [ "$platform_assets_on_release" -gt 0 ]; then
+      echo "==> 平台 ${PLATFORM} 已有 ${platform_assets_on_release} 个资产，整体跳过"
+      if [ "$sidecar_on_release" = false ]; then
+        echo "    警告：tar.gz 在 release 上但 sidecar 缺失——删除该 tar.gz 后重跑本脚本重新配对上传" >&2
+      fi
+      continue
+    fi
+    for f in "$DIST/$PLATFORM/$NAME-$VERSION-$PLATFORM.tar.gz" "$DIST/$PLATFORM/$NAME-$VERSION-$PLATFORM.tar.gz.sha256"; do
+      base="$(basename "$f")"
       echo "==> 上传资产 $base"
       if [ "$FORGE" = "github" ]; then
         curl -fsS -X POST "https://uploads.github.com/repos/$REPO/releases/$RELEASE_ID/assets?name=$base" \
@@ -134,35 +171,34 @@ if [ -n "${GITEA_TOKEN:-}" ]; then
     done
   done
   if [ "$FORGE" = "github" ]; then
-    URL="https://github.com/$REPO/releases/download/${TAG//\//%2F}/$NAME-$VERSION-darwin-arm64.tar.gz"
+    URL="https://github.com/$REPO/releases/download/${TAG//\//%2F}/$NAME-$VERSION-$FIRST_PLATFORM.tar.gz"
   else
-    URL="$(sed -E 's#/api/v1$##' <<<"$API")/$REPO/releases/download/${TAG//\//%2F}/$NAME-$VERSION-darwin-arm64.tar.gz"
+    URL="$(sed -E 's#/api/v1$##' <<<"$API")/$REPO/releases/download/${TAG//\//%2F}/$NAME-$VERSION-$FIRST_PLATFORM.tar.gz"
   fi
 else
-  URL="https://<host>/<owner>/<repo>/releases/download/att%2F$NAME%2Fv$VERSION/$NAME-$VERSION-darwin-arm64.tar.gz"
+  URL="https://<host>/<owner>/<repo>/releases/download/att%2F$NAME%2Fv$VERSION/$NAME-$VERSION-$FIRST_PLATFORM.tar.gz"
 fi
 
 # ---- 待录入元数据 / config url 片段 -------------------------------------------
-PLATFORM="${TARGETS%%,*}"
 # 录入哈希以 release 上实际资产为准：跳过上传时读回已挂 sidecar，否则用本地构建产物
-if [ -s "$DIST/$PLATFORM/effective.sha" ]; then
-  SHA256="$(cat "$DIST/$PLATFORM/effective.sha")"
-else
-  SHA256="$(cat "$DIST/$PLATFORM/$NAME-$VERSION-$PLATFORM.tar.gz.sha256")"
-fi
-cat <<EOF
+metadata_line() {
+  local platform="$1" sha
+  if [ -s "$DIST/$platform/effective.sha" ]; then
+    sha="$(cat "$DIST/$platform/effective.sha")"
+  else
+    sha="$(cat "$DIST/$platform/$NAME-$VERSION-$platform.tar.gz.sha256")"
+  fi
+  printf '    %-12s entry=%-16s sha256=%s\n' "$platform" "$(platform_entry "$platform")" "$sha"
+}
+echo
+echo "==> 完成。附件库录入页需要的信息（name=$NAME version=${VERSION}，逐平台一行）："
+for P in ${TARGETS//,/ }; do metadata_line "$P"; done
 
-==> 完成。附件库录入页需要的信息：
-    name:      $NAME
-    version:   $VERSION
-    entry:     $NAME
-    platform:  $PLATFORM
-    sha256:    $SHA256
+echo
+echo "==> 消费插件 mbws.config.ts url 直链片段（发布到库后可删 url 只留 name/version）："
+echo "    url: { \"${FIRST_PLATFORM}\": \"$URL\", ... }（其余平台同形，把 $FIRST_PLATFORM 换成对应平台键）"
 
-==> 消费插件 mbws.config.ts url 直链片段（发布到库后可删 url 只留 name/version）：
-    url: { "$PLATFORM": "$URL" }
-
-==> 提醒：附件库 name@version 不可覆写。升版本后同步更新消费插件的
-    attachments: [{ name: "$NAME", version: "$VERSION" }]，可用本脚本自查：
-    PLUGIN_CONFIG=<插件仓>/mbws.config.ts scripts/release.sh
-EOF
+echo
+echo "==> 提醒：附件库 name@version 不可覆写。升版本后同步更新消费插件的"
+echo "    attachments: [{ name: \"$NAME\", version: \"$VERSION\" }]，可用本脚本自查："
+echo "    PLUGIN_CONFIG=<插件仓>/mbws.config.ts scripts/release.sh"
