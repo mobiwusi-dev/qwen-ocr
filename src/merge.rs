@@ -52,7 +52,7 @@ pub fn build_review_prompt(width: i64, height: i64, boxes: &[Box]) -> String {
         })
         .collect();
     format!(
-        "你是中文视频OCR数据集标注质检专家。图片分辨率为{width}x{height}。\n下面是高精OCR检测到的候选文字与坐标 [x_min, y_min, x_max, y_max]：\n{}\n\n请对照原图完成以下标注，严格只输出合法JSON，不要输出额外说明：\n1. light_tag (bool): 是否存在严重反光或过曝导致文字无法辨认。\n2. mohu_tag (bool): 是否存在严重运动模糊或脱焦导致文字无法辨认。\n3. tiny_or_angle_tag (bool): 是否存在远距离过小或明显倾斜透视文字。\n4. items (list): 对每个候选idx输出 {{\"idx\": int, \"keep\": bool, \"text\": str, \"is_subtitle\": bool}}：\n   - keep: 真实文字填true，背景纹饰误检噪声填false。\n   - text: 严格核对原图文字，修正错漏字与全角中文标点，保留繁体原字。\n   - is_subtitle: 底部动态口播/解说硬字幕填true，顶部标题/栏目/展签/匾额等原生文字填false。\n输出格式：{{\"light_tag\": false, \"mohu_tag\": false, \"tiny_or_angle_tag\": false, \"items\": []}}",
+        "你是中文视频OCR数据集标注质检专家。图片分辨率为{width}x{height}。\n下面是高精OCR检测到的候选文字与坐标 [x_min, y_min, x_max, y_max]：\n{}\n\n请对照原图完成以下标注，严格只输出合法JSON，不要输出额外说明：\n1. light_tag (bool): 是否存在严重反光或过曝导致文字无法辨认。\n2. mohu_tag (bool): 是否存在严重运动模糊或脱焦导致文字无法辨认。\n3. tiny_or_angle_tag (bool): 是否存在远距离过小或明显倾斜透视文字。\n4. items (list): 对每个候选idx输出 {{\"idx\": int, \"keep\": bool, \"text\": str, \"is_subtitle\": bool}}：\n   - keep: 真实文字填true，背景纹饰误检噪声填false，身份证/车牌/门牌等敏感信息填false（数据集不收录个人信息）。\n   - text: 严格核对原图文字，修正错漏字与全角中文标点，保留繁体原字。\n   - is_subtitle: 底部动态口播/解说硬字幕填true，顶部标题/栏目/展签/匾额等原生文字填false。\n输出格式：{{\"light_tag\": false, \"mohu_tag\": false, \"tiny_or_angle_tag\": false, \"items\": []}}",
         serde_json::to_string(&indexed).unwrap_or_default()
     )
 }

@@ -148,13 +148,14 @@ impl std::ops::AddAssign for Usage {
     }
 }
 
-/// OCR 附带文字提示（需求口径）：繁体不转简体，古文按从右至左、从上至下阅读顺序输出。
+/// OCR 附带文字提示（需求口径）：繁体不转简体，古文按从右至左、从上至下阅读顺序输出；
+/// 敏感信息（身份证/车牌/门牌等）不做识别标注——数据集不能收录个人信息。
 /// env QWEN_OCR_TEXT_PROMPT 可整体覆盖（留空字符串则不发送提示）。
 pub fn ocr_text_prompt() -> Option<String> {
     match std::env::var("QWEN_OCR_TEXT_PROMPT") {
         Ok(value) => (!value.trim().is_empty()).then(|| value.trim().to_string()),
         Err(_) => Some(
-            "繁体字不转为简体，古文牌匾，楹联，碑文，需按古文阅读顺序（从右至左、从上至下）输出".to_string(),
+            "繁体字不转为简体，古文牌匾，楹联，碑文，需按古文阅读顺序（从右至左、从上至下）输出。视频中如出现敏感信息（如身份证、车牌、门牌），不需要识别标注，直接跳过".to_string(),
         ),
     }
 }

@@ -39,7 +39,9 @@
   `/api/v1/services/aigc/multimodal-generation/generation`），model 默认 `qwen-vl-ocr`，
   `ocr_options.task=advanced_recognition`，min_pixels 3072 / max_pixels 8388608；
   报文 content 里带文字提示（需求口径：**繁体字不转简体，古文牌匾/楹联/碑文按古文
-  阅读顺序从右至左、从上至下输出**；env `QWEN_OCR_TEXT_PROMPT` 可覆盖，留空则不发送）；
+  阅读顺序从右至左、从上至下输出；敏感信息（身份证/车牌/门牌）不识别标注直接跳过**
+  ——数据集不收录个人信息，review 的 keep 判据同口径兜底；env `QWEN_OCR_TEXT_PROMPT`
+  可覆盖，留空则不发送）；
 - VLM 走同主机 OpenAI 兼容 `/chat/completions`，model 默认 `qwen3.8-flash`
   （temperature 0 / max_tokens 1024 / enable_thinking false）；review 与 scene 共用；
 - 重试 4 次（HTTP 429/5xx + 连接/超时），退避 1/2/4s，单请求超时 120s；
