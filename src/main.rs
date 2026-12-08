@@ -7,7 +7,9 @@
 //!   scene  --images-dir D --image a --out F --report R（单帧 VLM 分类场景类型，候选见 merge.rs）
 //!
 //! stdout 进度行：`<stem> ok <N>` / `<stem> skip` / `<stem> fail <reason>`，
-//! 结尾 `summary done=N failed=N skipped=N`；报告 JSON {done, failed:[{image,reason}], skipped}。
+//! 开跑先来一行 `config ocr_model=<..> vlm_model=<..>`（当前生效模型，面板展示用），
+//! 结尾 `summary done=N failed=N skipped=N in=<入token> out=<出token>`；
+//! 报告 JSON {done, failed:[{image,reason}], skipped, usage:{input_tokens, output_tokens}}。
 //! 退出码：usage=1 read=2 decode=3 api=4 write=5；stderr 行 `qwen-ocr: <message> (<code>)`。
 
 mod api;
@@ -141,11 +143,13 @@ fn run_ocr(args: &Args) -> Result<Summary> {
     fs::create_dir_all(&out_dir)?;
 
     let cfg = api::ApiConfig::from_env()?;
+    log_config(&cfg);
     let stems = list_images(&images_dir, args.optional("images"))?;
     let mut summary = Summary::default();
 
     let queue = std::sync::Mutex::new(Vec::from_iter(stems.iter().cloned()));
     let failed = std::sync::Mutex::new(Vec::new());
+    let usage = std::sync::Mutex::new(api::Usage::default());
     std::thread::scope(|scope| {
         for _ in 0..concurrency {
             scope.spawn(|| loop {
@@ -166,7 +170,8 @@ fn run_ocr(args: &Args) -> Result<Summary> {
                     continue;
                 };
                 match ocr_one(&cfg, &image_path) {
-                    Ok(boxes) => {
+                    Ok((boxes, used)) => {
+                        *usage.lock().unwrap() += used;
                         let value = serde_json::json!({ "image": stem, "boxes": boxes });
                         if let Err(err) = write_json(&out_path, &value) {
                             failed.lock().unwrap().push((stem.clone(), err.to_string()));
@@ -188,16 +193,17 @@ fn run_ocr(args: &Args) -> Result<Summary> {
     summary.done = done;
     summary.failed = failed.into_inner().unwrap();
     summary.skipped = 0;
+    summary.usage = usage.into_inner().unwrap();
     write_json(&report, &summary.to_value())?;
     Ok(summary)
 }
 
 /// 一次图片 OCR：读盘 → base64 → API → 8 点转 bbox（口径见 merge）
-fn ocr_one(cfg: &api::ApiConfig, image_path: &Path) -> Result<Vec<merge::Box>> {
+fn ocr_one(cfg: &api::ApiConfig, image_path: &Path) -> Result<(Vec<merge::Box>, api::Usage)> {
     let bytes = fs::read(image_path).map_err(|e| anyhow!("读图失败：{e}"))?;
     let (width, height) = image_size(image_path)?;
     let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-    let words = api::call_ocr(cfg, &b64)?;
+    let (words, usage) = api::call_ocr(cfg, &b64)?;
     let mut boxes = Vec::new();
     for word in words {
         let Some(bbox) = merge::polygon_to_bbox(&word.location, width, height) else {
@@ -212,7 +218,7 @@ fn ocr_one(cfg: &api::ApiConfig, image_path: &Path) -> Result<Vec<merge::Box>> {
             source: merge::OCR_SOURCE.into(),
         });
     }
-    Ok(boxes)
+    Ok((boxes, usage))
 }
 
 // ── review ───────────────────────────────────────────────────────────────────
@@ -231,11 +237,13 @@ fn run_review(args: &Args) -> Result<Summary> {
     fs::create_dir_all(&out_dir)?;
 
     let cfg = api::ApiConfig::from_env()?;
+    log_config(&cfg);
     let stems = list_images(&images_dir, args.optional("images"))?;
     let mut summary = Summary::default();
 
     let queue = std::sync::Mutex::new(Vec::from_iter(stems.iter().cloned()));
     let failed: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+    let usage = std::sync::Mutex::new(api::Usage::default());
     let done = std::sync::atomic::AtomicUsize::new(0);
     let skipped = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|scope| {
@@ -265,7 +273,8 @@ fn run_review(args: &Args) -> Result<Summary> {
                 };
                 let boxes: Vec<merge::Box> = serde_json::from_value(ocr["boxes"].clone()).unwrap_or_default();
                 match review_one(&cfg, &image_path, boxes) {
-                    Ok(outcome) => {
+                    Ok((outcome, used)) => {
+                        *usage.lock().unwrap() += used;
                         let value = serde_json::json!({
                             "image": stem,
                             "boxes": outcome.boxes,
@@ -293,18 +302,19 @@ fn run_review(args: &Args) -> Result<Summary> {
     summary.done = done.into_inner();
     summary.failed = failed.into_inner().unwrap();
     summary.skipped = skipped.into_inner();
+    summary.usage = usage.into_inner().unwrap();
     write_json(&report, &summary.to_value())?;
     Ok(summary)
 }
 
-fn review_one(cfg: &api::ApiConfig, image_path: &Path, boxes: Vec<merge::Box>) -> Result<merge::ReviewOutcome> {
+fn review_one(cfg: &api::ApiConfig, image_path: &Path, boxes: Vec<merge::Box>) -> Result<(merge::ReviewOutcome, api::Usage)> {
     let (width, height) = image_size(image_path)?;
     let bytes = fs::read(image_path).map_err(|e| anyhow!("读图失败：{e}"))?;
     let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
     let prompt = merge::build_review_prompt(width, height, &boxes);
-    let content = api::call_vlm(cfg, &prompt, &b64)?;
+    let (content, usage) = api::call_vlm(cfg, &prompt, &b64)?;
     let verdict = merge::extract_json(&content)?;
-    Ok(merge::merge_review(boxes, &verdict, width, height))
+    Ok((merge::merge_review(boxes, &verdict, width, height), usage))
 }
 
 // ── pack ─────────────────────────────────────────────────────────────────────
@@ -367,7 +377,9 @@ fn run_scene(args: &Args) -> Result<Summary> {
         let bytes = fs::read(&image_path).map_err(|e| anyhow!("读图失败：{e}"))?;
         let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
         let cfg = api::ApiConfig::from_env()?;
-        let content = api::call_vlm(&cfg, &merge::build_scene_prompt(), &b64)?;
+        log_config(&cfg);
+        let (content, used) = api::call_vlm(&cfg, &merge::build_scene_prompt(), &b64)?;
+        summary.usage = used;
         let guessed = merge::scene_type_of(&merge::extract_json_value(&content)?)?;
         write_json(&out, &serde_json::json!({ "image": image_stem, "scene_type": guessed }))?;
         summary.done = 1;
@@ -384,6 +396,8 @@ struct Summary {
     done: usize,
     failed: Vec<(String, String)>,
     skipped: usize,
+    /// 本次运行的 API token 用量合计（pack 等无 API 子命令保持 0）
+    usage: api::Usage,
 }
 
 impl Summary {
@@ -392,8 +406,14 @@ impl Summary {
             "done": self.done,
             "failed": self.failed.iter().map(|(image, reason)| serde_json::json!({ "image": image, "reason": reason })).collect::<Vec<_>>(),
             "skipped": self.skipped,
+            "usage": { "input_tokens": self.usage.input_tokens, "output_tokens": self.usage.output_tokens },
         })
     }
+}
+
+/// 开跑先报一行当前生效的模型（面板顶栏展示用；凭据覆盖值只有这里知道）
+fn log_config(cfg: &api::ApiConfig) {
+    log(&format!("config ocr_model={} vlm_model={}", cfg.ocr_model, cfg.vlm_model));
 }
 
 /// 整次运行中止时的退出码归类：读盘类 → 2，解码类 → 3，API/key 类 → 4，写盘类 → 5
@@ -430,10 +450,12 @@ fn main() -> ExitCode {
     match result {
         Ok(summary) => {
             log(&format!(
-                "summary done={} failed={} skipped={}",
+                "summary done={} failed={} skipped={} in={} out={}",
                 summary.done,
                 summary.failed.len(),
-                summary.skipped
+                summary.skipped,
+                summary.usage.input_tokens,
+                summary.usage.output_tokens
             ));
             ExitCode::SUCCESS
         }

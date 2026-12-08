@@ -24,8 +24,11 @@
 
 - stdout 进度行：`<stem> ok <N框>` / `<stem> skip`（已有合法结果，断点续跑）/
   `<stem> fail <reason>` / `scene ok <短语>` / `scene skip`，
-  结尾 `summary done=N failed=N skipped=N`；报告 JSON
-  `{done, failed:[{image,reason}], skipped}`。
+  开跑先来一行 `config ocr_model=<..> vlm_model=<..>`（当前生效模型——凭据覆盖值
+  只有附件进程知道，面板顶栏展示靠它），
+  结尾 `summary done=N failed=N skipped=N in=<入token> out=<出token>`（in/out 由
+  API 响应 usage 累计；pack 等无 API 子命令不带）；报告 JSON
+  `{done, failed:[{image,reason}], skipped, usage:{input_tokens, output_tokens}}`。
 - 退出码：`usage=1 read=2 decode=3 api=4 write=5`；stderr 行 `qwen-ocr: <message> (<code>)`。
 - 8 点 → bbox 口径：奇偶位取横纵、round、min 钳 0、max 钳画布（≤0 不封顶）、
   退化框/空文本丢弃。消费插件 TS 侧同口径（video-ocr `src/shared/qwenOcr.ts`），改这边要同步那边。

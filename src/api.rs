@@ -123,6 +123,31 @@ fn truncate(text: &str, max: usize) -> String {
     }
 }
 
+/// 一次调用的 token 用量：原生口 usage.input/output_tokens，
+/// OpenAI 兼容口 usage.prompt/completion_tokens（两种字段名都认）
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Usage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+}
+
+impl Usage {
+    fn from_value(value: &serde_json::Value) -> Self {
+        let pick = |names: [&str; 2]| names.iter().filter_map(|n| value[*n].as_u64()).next().unwrap_or(0);
+        Usage {
+            input_tokens: pick(["input_tokens", "prompt_tokens"]),
+            output_tokens: pick(["output_tokens", "completion_tokens"]),
+        }
+    }
+}
+
+impl std::ops::AddAssign for Usage {
+    fn add_assign(&mut self, other: Self) {
+        self.input_tokens += other.input_tokens;
+        self.output_tokens += other.output_tokens;
+    }
+}
+
 /// OCR 附带文字提示（需求口径）：繁体不转简体，古文按从右至左、从上至下阅读顺序输出。
 /// env QWEN_OCR_TEXT_PROMPT 可整体覆盖（留空字符串则不发送提示）。
 pub fn ocr_text_prompt() -> Option<String> {
@@ -134,8 +159,8 @@ pub fn ocr_text_prompt() -> Option<String> {
     }
 }
 
-/// 一次 OCR 调用：返回 (words_info 数组原始项, width/height 由调用方给)
-pub fn call_ocr(cfg: &ApiConfig, image_b64: &str) -> Result<Vec<OcrWord>> {
+/// 一次 OCR 调用：返回 (words_info 数组原始项, 本次 token 用量)
+pub fn call_ocr(cfg: &ApiConfig, image_b64: &str) -> Result<(Vec<OcrWord>, Usage)> {
     let mut content = vec![serde_json::json!({
         "image": format!("data:image/jpeg;base64,{image_b64}"),
         "min_pixels": 3072,
@@ -157,6 +182,7 @@ pub fn call_ocr(cfg: &ApiConfig, image_b64: &str) -> Result<Vec<OcrWord>> {
     });
 
     let value = request_with_retry(&cfg.ocr_url(), &cfg.api_key, &body)?;
+    let usage = Usage::from_value(&value["usage"]);
     let output = &value["output"];
     let choices = output["choices"]
         .as_array()
@@ -184,7 +210,7 @@ pub fn call_ocr(cfg: &ApiConfig, image_b64: &str) -> Result<Vec<OcrWord>> {
             words.push(OcrWord { text, location });
         }
     }
-    Ok(words)
+    Ok((words, usage))
 }
 
 #[derive(Debug, Clone)]
@@ -194,8 +220,8 @@ pub struct OcrWord {
     pub location: Vec<f64>,
 }
 
-/// 一次 VLM 复核调用：返回模型输出文本（choices[0].message.content）
-pub fn call_vlm(cfg: &ApiConfig, prompt: &str, image_b64: &str) -> Result<String> {
+/// 一次 VLM 调用：返回 (模型输出文本 choices[0].message.content, 本次 token 用量)
+pub fn call_vlm(cfg: &ApiConfig, prompt: &str, image_b64: &str) -> Result<(String, Usage)> {
     let body = serde_json::json!({
         "model": cfg.vlm_model,
         "temperature": 0.0,
@@ -211,10 +237,11 @@ pub fn call_vlm(cfg: &ApiConfig, prompt: &str, image_b64: &str) -> Result<String
     });
 
     let value = request_with_retry(&cfg.vlm_url(), &cfg.api_key, &body)?;
+    let usage = Usage::from_value(&value["usage"]);
     let content = value["choices"][0]["message"]["content"]
         .as_str()
         .ok_or_else(|| anyhow!("VLM 响应缺少 message.content"))?;
-    Ok(content.to_string())
+    Ok((content.to_string(), usage))
 }
 
 #[cfg(test)]
@@ -238,5 +265,16 @@ mod tests {
         assert_eq!(backoff_delay(0), Duration::from_secs(1));
         assert_eq!(backoff_delay(1), Duration::from_secs(2));
         assert_eq!(backoff_delay(2), Duration::from_secs(4));
+    }
+
+    #[test]
+    fn usage_reads_both_field_name_conventions() {
+        let native = serde_json::json!({ "input_tokens": 100, "output_tokens": 20 });
+        let openai = serde_json::json!({ "prompt_tokens": 7, "completion_tokens": 3 });
+        let missing = serde_json::json!({});
+        let mut total = Usage::from_value(&native);
+        total += Usage::from_value(&openai);
+        assert_eq!(total, Usage { input_tokens: 107, output_tokens: 23 });
+        assert_eq!(Usage::from_value(&missing), Usage::default());
     }
 }
