@@ -436,7 +436,7 @@ fn main() -> ExitCode {
         return fail(EXIT_USAGE, "缺少子命令；可用：ocr / review / pack");
     };
     if command == "--version" || command == "-v" {
-        log("qwen-ocr 0.2.1");
+        log(concat!("qwen-ocr ", env!("CARGO_PKG_VERSION")));
         return ExitCode::SUCCESS;
     }
     let rest = &argv[1..];
