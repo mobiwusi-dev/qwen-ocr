@@ -18,7 +18,7 @@
 | 子命令 | 参数 | 产物 |
 | --- | --- | --- |
 | `ocr` | `--images-dir D --out-dir D --report F [--images a,b] [--concurrency N(3)]` | 每图 `<out-dir>/<stem>.json`：`{image, boxes:[{text, bbox:[x_min,y_min,x_max,y_max], polygon:[8], is_subtitle, source:"ocr"}]}` |
-| `review` | `--images-dir D --boxes-dir D --out-dir D --report F [--images a,b]` | 每图 `{image, boxes(合并后), light, mohu, tiny_or_angle}`（VLM keep=false 弃框、text 纠错、is_subtitle 缺省几何兜底 y_min≥0.72h） |
+| `review` | `--images-dir D --boxes-dir D --out-dir D --report F [--images a,b] [--concurrency N(3)]` | 每图 `{image, boxes(合并后), light, mohu, tiny_or_angle}`（VLM keep=false 弃框、text 纠错、is_subtitle 缺省几何兜底 y_min≥0.72h）。0.2.2 起与 ocr 同款并发闸，此前串行 |
 | `pack` | `--images-dir D --out-dir D [--max-width 960] [--quality 70]` | 每图 `<out-dir>/<stem>.txt`：`data:image/jpeg;base64,...`（规避 job.read 4MB 上限） |
 | `scene` | `--images-dir D --image a --out F --report R` | 单帧 VLM 场景分类 → `{image, scene_type}` 写 `--out`；已有结果 skip（断点续跑）。scene_type 是模型给的短标签（**不设枚举**，示例引导，≤10 字），形状不合格整体失败 |
 
@@ -42,7 +42,7 @@
 - 重试 4 次（HTTP 429/5xx + 连接/超时），退避 1/2/4s，单请求超时 120s；
 - env：`QWEN_OCR_API_KEY`（fallback `DASHSCOPE_API_KEY` / `BAILIAN_API_KEY`——宿主经
   manifest `credentials` 声明注入）、`QWEN_OCR_BASE_URL`、`QWEN_OCR_MODEL`、`QWEN_VLM_MODEL`、
-  `QWEN_OCR_CONCURRENCY`、`QWEN_OCR_TEXT_PROMPT`。
+  `QWEN_OCR_TEXT_PROMPT`（并发不由 env 控制，走 `--concurrency` 参数）。
 - 已实测：百炼 MaaS 上 `qwen-vl-ocr` 可用、`qwen3.5-ocr` 报 Model not exist。
 
 ## 开发

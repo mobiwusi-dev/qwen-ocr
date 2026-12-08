@@ -2,7 +2,7 @@
 //!
 //! 子命令：
 //!   ocr    --images-dir D --out-dir D --report F [--images a,b] [--concurrency N]
-//!   review --images-dir D --boxes-dir D --out-dir D --report F [--images a,b]
+//!   review --images-dir D --boxes-dir D --out-dir D --report F [--images a,b] [--concurrency N(3)]
 //!   pack   --images-dir D --out-dir D [--max-width 960] [--quality 70]
 //!   scene  --images-dir D --image a --out F --report R（单帧 VLM 分类场景类型，候选见 merge.rs）
 //!
@@ -222,49 +222,77 @@ fn run_review(args: &Args) -> Result<Summary> {
     let boxes_dir = PathBuf::from(args.require("boxes-dir")?);
     let out_dir = PathBuf::from(args.require("out-dir")?);
     let report = PathBuf::from(args.require("report")?);
+    // 与 ocr 同款的并发闸：VLM 逐帧复核原来是一帧一帧串行调，帧数多时是整条链的大头
+    let concurrency: usize = args
+        .optional("concurrency")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3)
+        .clamp(1, 16);
     fs::create_dir_all(&out_dir)?;
 
     let cfg = api::ApiConfig::from_env()?;
     let stems = list_images(&images_dir, args.optional("images"))?;
     let mut summary = Summary::default();
 
-    for stem in &stems {
-        let out_path = out_dir.join(format!("{stem}.json"));
-        if read_result(&out_path).is_some() {
-            summary.skipped += 1;
-            log(&format!("{stem} skip"));
-            continue;
+    let queue = std::sync::Mutex::new(Vec::from_iter(stems.iter().cloned()));
+    let failed: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+    let done = std::sync::atomic::AtomicUsize::new(0);
+    let skipped = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..concurrency {
+            scope.spawn(|| loop {
+                let stem = {
+                    let mut guard = queue.lock().unwrap();
+                    guard.pop()
+                };
+                let Some(stem) = stem else { break };
+
+                let out_path = out_dir.join(format!("{stem}.json"));
+                if read_result(&out_path).is_some() {
+                    skipped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    log(&format!("{stem} skip"));
+                    continue;
+                }
+                let Some(ocr) = read_result(&boxes_dir.join(format!("{stem}.json"))) else {
+                    failed.lock().unwrap().push((stem.clone(), "ocr result missing".into()));
+                    log(&format!("{stem} fail ocr result missing"));
+                    continue;
+                };
+                let Some(image_path) = find_image(&images_dir, &stem) else {
+                    failed.lock().unwrap().push((stem.clone(), "image not found".into()));
+                    log(&format!("{stem} fail image not found"));
+                    continue;
+                };
+                let boxes: Vec<merge::Box> = serde_json::from_value(ocr["boxes"].clone()).unwrap_or_default();
+                match review_one(&cfg, &image_path, boxes) {
+                    Ok(outcome) => {
+                        let value = serde_json::json!({
+                            "image": stem,
+                            "boxes": outcome.boxes,
+                            "light": outcome.light,
+                            "mohu": outcome.mohu,
+                            "tiny_or_angle": outcome.tiny_or_angle,
+                        });
+                        if let Err(err) = write_json(&out_path, &value) {
+                            failed.lock().unwrap().push((stem.clone(), err.to_string()));
+                            log(&format!("{stem} fail {err}"));
+                            continue;
+                        }
+                        done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        log(&format!("{stem} ok"));
+                    }
+                    Err(err) => {
+                        failed.lock().unwrap().push((stem.clone(), err.to_string()));
+                        log(&format!("{stem} fail {err}"));
+                    }
+                }
+            });
         }
-        let Some(ocr) = read_result(&boxes_dir.join(format!("{stem}.json"))) else {
-            summary.failed.push((stem.clone(), "ocr result missing".into()));
-            log(&format!("{stem} fail ocr result missing"));
-            continue;
-        };
-        let Some(image_path) = find_image(&images_dir, stem) else {
-            summary.failed.push((stem.clone(), "image not found".into()));
-            log(&format!("{stem} fail image not found"));
-            continue;
-        };
-        let boxes: Vec<merge::Box> = serde_json::from_value(ocr["boxes"].clone()).unwrap_or_default();
-        match review_one(&cfg, &image_path, boxes) {
-            Ok(outcome) => {
-                let value = serde_json::json!({
-                    "image": stem,
-                    "boxes": outcome.boxes,
-                    "light": outcome.light,
-                    "mohu": outcome.mohu,
-                    "tiny_or_angle": outcome.tiny_or_angle,
-                });
-                write_json(&out_path, &value)?;
-                summary.done += 1;
-                log(&format!("{stem} ok"));
-            }
-            Err(err) => {
-                summary.failed.push((stem.clone(), err.to_string()));
-                log(&format!("{stem} fail {err}"));
-            }
-        }
-    }
+    });
+
+    summary.done = done.into_inner();
+    summary.failed = failed.into_inner().unwrap();
+    summary.skipped = skipped.into_inner();
     write_json(&report, &summary.to_value())?;
     Ok(summary)
 }
