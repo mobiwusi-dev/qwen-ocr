@@ -1,10 +1,14 @@
 //! qwen-ocr 附件入口。CLI 只认「图片目录」，不含视频/帧语义（跨项目通用）。
 //!
 //! 子命令：
-//!   ocr    --images-dir D --out-dir D --report F [--images a,b] [--concurrency N]
-//!   review --images-dir D --boxes-dir D --out-dir D --report F [--images a,b] [--concurrency N(3)]
+//!   ocr    --images-dir D --out-dir D --report F [--images a,b] [--concurrency N] [--prompt-file F]
+//!   review --images-dir D --boxes-dir D --out-dir D --report F [--images a,b] [--concurrency N(3)] [--prompt-file F]
 //!   pack   --images-dir D --out-dir D [--max-width 960] [--quality 70]
-//!   scene  --images-dir D --image a --out F --report R（单帧 VLM 分类场景类型，候选见 merge.rs）
+//!   scene  --images-dir D --image a --out F --report R [--prompt-file F]（单帧 VLM 分类场景类型）
+//!
+//! --prompt-file：提示词外置（调用方优化措辞不必重新发版附件）。ocr = 纯文本；
+//! review = 模板，占位符 {width} {height} {items}（缺 {items} 回落内置默认）；
+//! scene = 纯文本。读失败/空白回落内置默认并 stderr 提示，不 fail。
 //!
 //! stdout 进度行：`<stem> ok <N>` / `<stem> skip` / `<stem> fail <reason>`，
 //! 开跑先来一行 `config ocr_model=<..> vlm_model=<..>`（当前生效模型，面板展示用），
@@ -133,6 +137,25 @@ fn read_result(path: &Path) -> Option<serde_json::Value> {
     fs::read_to_string(path).ok().and_then(|text| serde_json::from_str(&text).ok())
 }
 
+/// 读取 --prompt-file 覆盖文本：读失败/空白 → None（回落 env/内置默认）并 stderr 提示，
+/// 不 fail——提示词优化的安全网（坏文件不至于打断整条流水线）
+fn read_prompt_file(path: &str) -> Option<String> {
+    match fs::read_to_string(path) {
+        Ok(text) if !text.trim().is_empty() => {
+            log(&format!("prompt-file {path}"));
+            Some(text)
+        }
+        Ok(_) => {
+            let _ = writeln!(std::io::stderr(), "qwen-ocr: 提示词文件为空，回落默认 ({path})");
+            None
+        }
+        Err(err) => {
+            let _ = writeln!(std::io::stderr(), "qwen-ocr: 读提示词文件失败 {err}，回落默认 ({path})");
+            None
+        }
+    }
+}
+
 // ── ocr ──────────────────────────────────────────────────────────────────────
 
 fn run_ocr(args: &Args) -> Result<Summary> {
@@ -144,6 +167,11 @@ fn run_ocr(args: &Args) -> Result<Summary> {
 
     let cfg = api::ApiConfig::from_env()?;
     log_config(&cfg);
+    // 提示词优先级：--prompt-file > env QWEN_OCR_TEXT_PROMPT > 内置默认；文件读一次传引用进线程
+    let ocr_prompt = args
+        .optional("prompt-file")
+        .and_then(read_prompt_file)
+        .or_else(api::ocr_text_prompt);
     let stems = list_images(&images_dir, args.optional("images"))?;
     let mut summary = Summary::default();
 
@@ -169,7 +197,7 @@ fn run_ocr(args: &Args) -> Result<Summary> {
                     log(&format!("{stem} fail image not found"));
                     continue;
                 };
-                match ocr_one(&cfg, &image_path) {
+                match ocr_one(&cfg, &image_path, ocr_prompt.as_deref()) {
                     Ok((boxes, used)) => {
                         *usage.lock().unwrap() += used;
                         let value = serde_json::json!({ "image": stem, "boxes": boxes });
@@ -199,11 +227,11 @@ fn run_ocr(args: &Args) -> Result<Summary> {
 }
 
 /// 一次图片 OCR：读盘 → base64 → API → 8 点转 bbox（口径见 merge）
-fn ocr_one(cfg: &api::ApiConfig, image_path: &Path) -> Result<(Vec<merge::Box>, api::Usage)> {
+fn ocr_one(cfg: &api::ApiConfig, image_path: &Path, text_prompt: Option<&str>) -> Result<(Vec<merge::Box>, api::Usage)> {
     let bytes = fs::read(image_path).map_err(|e| anyhow!("读图失败：{e}"))?;
     let (width, height) = image_size(image_path)?;
     let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-    let (words, usage) = api::call_ocr(cfg, &b64)?;
+    let (words, usage) = api::call_ocr(cfg, &b64, text_prompt)?;
     let mut boxes = Vec::new();
     for word in words {
         let Some(bbox) = merge::polygon_to_bbox(&word.location, width, height) else {
@@ -216,6 +244,7 @@ fn ocr_one(cfg: &api::ApiConfig, image_path: &Path) -> Result<(Vec<merge::Box>, 
             polygon,
             is_subtitle: false,
             source: merge::OCR_SOURCE.into(),
+            confidence: None,
         });
     }
     Ok((boxes, usage))
@@ -238,6 +267,8 @@ fn run_review(args: &Args) -> Result<Summary> {
 
     let cfg = api::ApiConfig::from_env()?;
     log_config(&cfg);
+    // 覆盖模板读一次传引用（缺 {items} 占位符时 build_review_prompt_from 回落内置默认）
+    let review_template = args.optional("prompt-file").and_then(read_prompt_file);
     let stems = list_images(&images_dir, args.optional("images"))?;
     let mut summary = Summary::default();
 
@@ -272,7 +303,7 @@ fn run_review(args: &Args) -> Result<Summary> {
                     continue;
                 };
                 let boxes: Vec<merge::Box> = serde_json::from_value(ocr["boxes"].clone()).unwrap_or_default();
-                match review_one(&cfg, &image_path, boxes) {
+                match review_one(&cfg, &image_path, boxes, review_template.as_deref()) {
                     Ok((outcome, used)) => {
                         *usage.lock().unwrap() += used;
                         let value = serde_json::json!({
@@ -307,11 +338,16 @@ fn run_review(args: &Args) -> Result<Summary> {
     Ok(summary)
 }
 
-fn review_one(cfg: &api::ApiConfig, image_path: &Path, boxes: Vec<merge::Box>) -> Result<(merge::ReviewOutcome, api::Usage)> {
+fn review_one(
+    cfg: &api::ApiConfig,
+    image_path: &Path,
+    boxes: Vec<merge::Box>,
+    template: Option<&str>,
+) -> Result<(merge::ReviewOutcome, api::Usage)> {
     let (width, height) = image_size(image_path)?;
     let bytes = fs::read(image_path).map_err(|e| anyhow!("读图失败：{e}"))?;
     let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-    let prompt = merge::build_review_prompt(width, height, &boxes);
+    let prompt = merge::build_review_prompt_from(template, width, height, &boxes);
     let (content, usage) = api::call_vlm(cfg, &prompt, &b64)?;
     let verdict = merge::extract_json(&content)?;
     Ok((merge::merge_review(boxes, &verdict, width, height), usage))
@@ -378,7 +414,8 @@ fn run_scene(args: &Args) -> Result<Summary> {
         let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
         let cfg = api::ApiConfig::from_env()?;
         log_config(&cfg);
-        let (content, used) = api::call_vlm(&cfg, &merge::build_scene_prompt(), &b64)?;
+        let scene_template = args.optional("prompt-file").and_then(read_prompt_file);
+        let (content, used) = api::call_vlm(&cfg, &merge::build_scene_prompt_from(scene_template.as_deref()), &b64)?;
         summary.usage = used;
         let guessed = merge::scene_type_of(&merge::extract_json_value(&content)?)?;
         write_json(&out, &serde_json::json!({ "image": image_stem, "scene_type": guessed }))?;

@@ -17,10 +17,16 @@
 
 | 子命令 | 参数 | 产物 |
 | --- | --- | --- |
-| `ocr` | `--images-dir D --out-dir D --report F [--images a,b] [--concurrency N(3)]` | 每图 `<out-dir>/<stem>.json`：`{image, boxes:[{text, bbox:[x_min,y_min,x_max,y_max], polygon:[8], is_subtitle, source:"ocr"}]}` |
-| `review` | `--images-dir D --boxes-dir D --out-dir D --report F [--images a,b] [--concurrency N(3)]` | 每图 `{image, boxes(合并后), light, mohu, tiny_or_angle}`（VLM keep=false 弃框、text 纠错、is_subtitle 缺省几何兜底 y_min≥0.72h）。0.2.2 起与 ocr 同款并发闸，此前串行 |
+| `ocr` | `--images-dir D --out-dir D --report F [--images a,b] [--concurrency N(3)] [--prompt-file F]` | 每图 `<out-dir>/<stem>.json`：`{image, boxes:[{text, bbox:[x_min,y_min,x_max,y_max], polygon:[8], is_subtitle, source:"ocr"}]}` |
+| `review` | `--images-dir D --boxes-dir D --out-dir D --report F [--images a,b] [--concurrency N(3)] [--prompt-file F]` | 每图 `{image, boxes(合并后), light, mohu, tiny_or_angle}`（VLM keep=false 弃框、text 纠错、is_subtitle 缺省几何兜底 y_min≥0.72h）。0.2.2 起与 ocr 同款并发闸，此前串行；0.2.4 起 boxes 带 `confidence`（VLM 打的文本置信度 0-100，钳制越界；无分不序列化） |
 | `pack` | `--images-dir D --out-dir D [--max-width 960] [--quality 70]` | 每图 `<out-dir>/<stem>.txt`：`data:image/jpeg;base64,...`（规避 job.read 4MB 上限） |
-| `scene` | `--images-dir D --image a --out F --report R` | 单帧 VLM 场景分类 → `{image, scene_type}` 写 `--out`；已有结果 skip（断点续跑）。scene_type 是模型给的短标签（**不设枚举**，示例引导，≤10 字），形状不合格整体失败 |
+| `scene` | `--images-dir D --image a --out F --report R [--prompt-file F]` | 单帧 VLM 场景分类 → `{image, scene_type}` 写 `--out`；已有结果 skip（断点续跑）。scene_type 是模型给的短标签（**不设枚举**，示例引导，≤10 字），形状不合格整体失败 |
+
+**`--prompt-file`（0.2.4 起）**：提示词外置——调用方优化措辞不必重新发版附件。
+ocr/scene 传纯文本整体替换；review 传模板，占位符 `{width}` `{height}` `{items}`
+（items = `[{idx, text, bbox}]` JSON，缺 `{items}` 视为坏模板回落内置默认）。
+读失败/空白回落内置默认并 stderr 提示，不 fail；生效时 stdout 出一行
+`prompt-file <path>`。优先级：`--prompt-file` > env `QWEN_OCR_TEXT_PROMPT`（仅 ocr）> 内置默认。
 
 - stdout 进度行：`<stem> ok <N框>` / `<stem> skip`（已有合法结果，断点续跑）/
   `<stem> fail <reason>` / `scene ok <短语>` / `scene skip`，
@@ -53,7 +59,7 @@
 ## 开发
 
 ```bash
-cargo test          # 7 例：prompt 组装 / bbox 转换 / 合并逻辑 / 退避序列 / CLI 解析
+cargo test          # 12 例：prompt 组装与模板覆盖 / bbox 转换 / 合并与 confidence / 退避序列 / CLI 解析
 cargo build --release
 ```
 

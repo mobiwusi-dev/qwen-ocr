@@ -150,25 +150,26 @@ impl std::ops::AddAssign for Usage {
 
 /// OCR 附带文字提示（需求口径）：繁体不转简体，古文按从右至左、从上至下阅读顺序输出；
 /// 敏感信息（身份证/车牌/门牌等）不做识别标注——数据集不能收录个人信息。
+pub const DEFAULT_OCR_TEXT_PROMPT: &str = "繁体字不转为简体，古文牌匾，楹联，碑文，需按古文阅读顺序（从右至左、从上至下）输出。视频中如出现敏感信息（如身份证、车牌、门牌），不需要识别标注，直接跳过";
+
 /// env QWEN_OCR_TEXT_PROMPT 可整体覆盖（留空字符串则不发送提示）。
+/// 优先级：CLI --prompt-file > 本 env > 内置默认（解析在 main.rs）。
 pub fn ocr_text_prompt() -> Option<String> {
     match std::env::var("QWEN_OCR_TEXT_PROMPT") {
         Ok(value) => (!value.trim().is_empty()).then(|| value.trim().to_string()),
-        Err(_) => Some(
-            "繁体字不转为简体，古文牌匾，楹联，碑文，需按古文阅读顺序（从右至左、从上至下）输出。视频中如出现敏感信息（如身份证、车牌、门牌），不需要识别标注，直接跳过".to_string(),
-        ),
+        Err(_) => Some(DEFAULT_OCR_TEXT_PROMPT.to_string()),
     }
 }
 
-/// 一次 OCR 调用：返回 (words_info 数组原始项, 本次 token 用量)
-pub fn call_ocr(cfg: &ApiConfig, image_b64: &str) -> Result<(Vec<OcrWord>, Usage)> {
+/// 一次 OCR 调用：text_prompt 为最终生效的提示词（None = 不发送）
+pub fn call_ocr(cfg: &ApiConfig, image_b64: &str, text_prompt: Option<&str>) -> Result<(Vec<OcrWord>, Usage)> {
     let mut content = vec![serde_json::json!({
         "image": format!("data:image/jpeg;base64,{image_b64}"),
         "min_pixels": 3072,
         "max_pixels": 8388608,
         "enable_rotate": false
     })];
-    if let Some(prompt) = ocr_text_prompt() {
+    if let Some(prompt) = text_prompt {
         content.push(serde_json::json!({ "type": "text", "text": prompt }));
     }
     let body = serde_json::json!({
