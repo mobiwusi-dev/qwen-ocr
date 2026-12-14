@@ -137,6 +137,23 @@ fn read_result(path: &Path) -> Option<serde_json::Value> {
     fs::read_to_string(path).ok().and_then(|text| serde_json::from_str(&text).ok())
 }
 
+/// 产物来源版本戳：ocr/review/scene 的结果 JSON 内嵌 "producer": "qwen-ocr/<ver>"。
+/// 断点续跑的 skip 只在 producer 与当前二进制一致时成立——附件升级（产物字段面
+/// 可能变化）自动视为缓存失效重算，调用方不必清目录。宁可过度失效（多算一次）
+/// 不可失效不足（旧 schema 被原样读回）。
+const PRODUCER: &str = concat!("qwen-ocr/", env!("CARGO_PKG_VERSION"));
+
+/// 读结果文件并校验来源：文件缺失 / 非法 JSON / producer 不匹配（旧版本所写或
+/// 无此键的上一代产物）→ None，调用方按需重算
+fn read_compatible_result(path: &Path) -> Option<serde_json::Value> {
+    let value = read_result(path)?;
+    if value["producer"].as_str() == Some(PRODUCER) {
+        Some(value)
+    } else {
+        None
+    }
+}
+
 /// 读取 --prompt-file 覆盖文本：读失败/空白 → None（回落 env/内置默认）并 stderr 提示，
 /// 不 fail——提示词优化的安全网（坏文件不至于打断整条流水线）
 fn read_prompt_file(path: &str) -> Option<String> {
@@ -188,7 +205,7 @@ fn run_ocr(args: &Args) -> Result<Summary> {
                 let Some(stem) = stem else { break };
 
                 let out_path = out_dir.join(format!("{stem}.json"));
-                if read_result(&out_path).is_some() {
+                if read_compatible_result(&out_path).is_some() {
                     log(&format!("{stem} skip"));
                     continue;
                 }
@@ -200,7 +217,7 @@ fn run_ocr(args: &Args) -> Result<Summary> {
                 match ocr_one(&cfg, &image_path, ocr_prompt.as_deref()) {
                     Ok((boxes, used)) => {
                         *usage.lock().unwrap() += used;
-                        let value = serde_json::json!({ "image": stem, "boxes": boxes });
+                        let value = serde_json::json!({ "producer": PRODUCER, "image": stem, "boxes": boxes });
                         if let Err(err) = write_json(&out_path, &value) {
                             failed.lock().unwrap().push((stem.clone(), err.to_string()));
                             log(&format!("{stem} fail {err}"));
@@ -287,12 +304,14 @@ fn run_review(args: &Args) -> Result<Summary> {
                 let Some(stem) = stem else { break };
 
                 let out_path = out_dir.join(format!("{stem}.json"));
-                if read_result(&out_path).is_some() {
+                if read_compatible_result(&out_path).is_some() {
                     skipped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     log(&format!("{stem} skip"));
                     continue;
                 }
-                let Some(ocr) = read_result(&boxes_dir.join(format!("{stem}.json"))) else {
+                // boxes 输入同样校验 producer：旧版 ocr 产物不作数（字段面可能不同），
+                // 报 missing 让上游重跑该帧的 ocr
+                let Some(ocr) = read_compatible_result(&boxes_dir.join(format!("{stem}.json"))) else {
                     failed.lock().unwrap().push((stem.clone(), "ocr result missing".into()));
                     log(&format!("{stem} fail ocr result missing"));
                     continue;
@@ -307,6 +326,7 @@ fn run_review(args: &Args) -> Result<Summary> {
                     Ok((outcome, used)) => {
                         *usage.lock().unwrap() += used;
                         let value = serde_json::json!({
+                            "producer": PRODUCER,
                             "image": stem,
                             "boxes": outcome.boxes,
                             "light": outcome.light,
@@ -403,7 +423,7 @@ fn run_scene(args: &Args) -> Result<Summary> {
     let report = PathBuf::from(args.require("report")?);
     let mut summary = Summary::default();
 
-    if read_result(&out).is_some() {
+    if read_compatible_result(&out).is_some() {
         summary.skipped = 1;
         log("scene skip");
     } else {
@@ -418,7 +438,7 @@ fn run_scene(args: &Args) -> Result<Summary> {
         let (content, used) = api::call_vlm(&cfg, &merge::build_scene_prompt_from(scene_template.as_deref()), &b64)?;
         summary.usage = used;
         let guessed = merge::scene_type_of(&merge::extract_json_value(&content)?)?;
-        write_json(&out, &serde_json::json!({ "image": image_stem, "scene_type": guessed }))?;
+        write_json(&out, &serde_json::json!({ "producer": PRODUCER, "image": image_stem, "scene_type": guessed }))?;
         summary.done = 1;
         log(&format!("scene ok {guessed}"));
     }
@@ -497,5 +517,38 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Err((code, err)) => fail(code, &err.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_compatible_result_checks_producer() {
+        let dir = std::env::temp_dir().join(format!("qwen-ocr-producer-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("F000001.json");
+
+        // 文件缺失 → None
+        assert!(read_compatible_result(&path).is_none());
+
+        // 无 producer 键（0.2.4 及更早的上一代产物）→ None，需重算
+        fs::write(&path, r#"{"image":"F000001","boxes":[]}"#).unwrap();
+        assert!(read_compatible_result(&path).is_none());
+
+        // producer 版本不匹配 → None
+        fs::write(&path, r#"{"producer":"qwen-ocr/0.2.4","image":"F000001"}"#).unwrap();
+        assert!(read_compatible_result(&path).is_none());
+
+        // 与当前二进制一致 → 命中缓存
+        fs::write(&path, format!(r#"{{"producer":"{PRODUCER}","image":"F000001"}}"#)).unwrap();
+        assert!(read_compatible_result(&path).is_some());
+
+        // 非法 JSON → None
+        fs::write(&path, "not json").unwrap();
+        assert!(read_compatible_result(&path).is_none());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
