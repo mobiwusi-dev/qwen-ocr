@@ -20,6 +20,7 @@
 | `ocr` | `--images-dir D --out-dir D --report F [--images a,b] [--concurrency N(3)] [--prompt-file F]` | 每图 `<out-dir>/<stem>.json`：`{image, boxes:[{text, bbox:[x_min,y_min,x_max,y_max], polygon:[8], is_subtitle, source:"ocr"}]}` |
 | `review` | `--images-dir D --boxes-dir D --out-dir D --report F [--images a,b] [--concurrency N(3)] [--prompt-file F]` | 每图 `{image, boxes(合并后), light, mohu, tiny_or_angle}`（VLM keep=false 弃框、text 纠错、is_subtitle 缺省几何兜底 y_min≥0.72h）。0.2.2 起与 ocr 同款并发闸，此前串行；0.2.4 起 boxes 带 `confidence`（VLM 打的文本置信度 0-100，钳制越界；无分不序列化） |
 | `pack` | `--images-dir D --out-dir D [--max-width 960] [--quality 70]` | 每图 `<out-dir>/<stem>.txt`：`data:image/jpeg;base64,...`（规避 job.read 4MB 上限） |
+| `count`（未发布） | `--images-dir D --out F --report R [--images a,b] [--concurrency N(2)] [--box-thresh 0.55] [--max-side N]` | 文本检测**计数**（不识别文字、不调大模型）：帧图 `multipart/form-data` 批量 POST 给外部计数服务 `POST {TEXT_DETECT_API_URL}/v1/detect/batch`（字段 `files`，头 `X-API-Key`；单批 ≤32 张/≤64MB），写 `--out`：`{items:[{image,count,width,height}], failed:[{image,reason}]}`。整批因坏帧被拒（400/413）→ 逐帧重发，坏帧只记自己；整批超限 → 对半拆批；503/429/网络抖动重试（见下）；一帧都没数出且是整批级故障（401/服务不可用）→ 退出码 4。消费方用作「这帧文字多不多」的参考数字 |
 | `scene` | `--images-dir D --image a --out F --report R [--prompt-file F]` | 单帧 VLM 场景分类 → `{image, scene_type}` 写 `--out`；已有结果 skip（断点续跑）。scene_type 是模型给的短标签（**不设枚举**，示例引导，≤10 字），形状不合格整体失败 |
 
 **`--prompt-file`（0.2.4 起）**：提示词外置——调用方优化措辞不必重新发版附件。
@@ -51,6 +52,9 @@ ocr/scene 传纯文本整体替换；review 传模板，占位符 `{width}` `{he
 - VLM 走同主机 OpenAI 兼容 `/chat/completions`，model 默认 `qwen3.8-flash`
   （temperature 0 / max_tokens 1024 / enable_thinking false）；review 与 scene 共用；
 - 重试 4 次（HTTP 429/5xx + 连接/超时），退避 1/2/4s，单请求超时 120s；
+- `count` 子命令另读两个 env（宿主经消费插件 manifest `credentials` 声明注入）：`TEXT_DETECT_API_URL`
+  （服务地址，协议 + 主机）、`TEXT_DETECT_API_KEY`（`X-API-Key`）。服务在海外：连接超时 30s、
+  单请求超时 300s，瞬时错误最多试 3 次（退避 1/2s）；
 - env：`QWEN_OCR_API_KEY`（fallback `DASHSCOPE_API_KEY` / `BAILIAN_API_KEY`——宿主经
   manifest `credentials` 声明注入）、`QWEN_OCR_BASE_URL`、`QWEN_OCR_MODEL`、`QWEN_VLM_MODEL`、
   `QWEN_OCR_TEXT_PROMPT`（并发不由 env 控制，走 `--concurrency` 参数）。
